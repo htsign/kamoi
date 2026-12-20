@@ -139,7 +139,7 @@ impl App {
 
     fn exclude(&mut self, exe: String) {
         let name = crate::config::file_name(&exe).to_owned();
-        self.note = Some(if self.config.add_exclusion(exe) { format!("{name} を追加しました") } else { format!("{name} はすでに一覧にあります") });
+        self.note = Some(if self.config.add_exclusion(exe) { format!("{name} を追加しました") } else { format!("{name} はすでに対象外です") });
     }
 }
 
@@ -316,12 +316,23 @@ impl App {
                     ui.checkbox(&mut entry.name_only, "名前だけで照合")
                         .on_hover_text("フォルダーを問わず、ファイル名が同じなら対象外にします。\n更新でフォルダー名が変わるアプリ向けです");
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        // (a small line of text needs less height than a button)
+                        ui.spacing_mut().interact_size.y = 0.0;
                         ui.add(egui::Label::new(RichText::new(entry.file_name()).strong()).truncate());
-                        ui.add(egui::Label::new(RichText::new(&entry.path).weak().size(11.0)).truncate()).on_hover_text(&entry.path);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut entry.path)
+                                .id_salt(("exclusion", i))
+                                .font(FontId::proportional(12.0))
+                                .margin(Margin::symmetric(6, 3))
+                                .desired_width(f32::INFINITY),
+                        );
                     });
                 });
             });
+        }
+        if !self.config.exclude.is_empty() {
+            ui.label(RichText::new("パスは編集可。* は任意の文字列（\\ も含む）、? は任意の 1 文字").weak().size(11.0));
         }
         if let Some(i) = removed {
             self.config.exclude.remove(i);
@@ -456,7 +467,7 @@ fn app_row(ui: &mut Ui, app: &windows::App, listed: bool) -> bool {
     }
     let inside = rect.shrink2(vec2(8.0, 4.0));
     let name = crate::config::file_name(&app.exe);
-    let name = if listed { format!("{name}（追加済み）") } else { name.to_owned() };
+    let name = if listed { format!("{name}（対象外）") } else { name.to_owned() };
     let color = if listed { visuals.weak_text_color() } else { visuals.strong_text_color() };
     let painter = ui.painter().with_clip_rect(inside.intersect(ui.clip_rect()));
     painter.text(inside.left_top(), Align2::LEFT_TOP, name, FontId::proportional(14.0), color);

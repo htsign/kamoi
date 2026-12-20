@@ -92,6 +92,8 @@ impl Default for Dim {
 /// An application whose windows are neither snapped nor measured.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exclusion {
+    /// The program's path, in which `*` stands for any characters, folders included, and `?` for any one. Without a folder it is
+    /// compared with the file name.
     pub path: String,
     /// Compare the file name only, for programs whose folder changes with each update.
     #[serde(default)]
@@ -105,17 +107,49 @@ impl Exclusion {
     }
 
     pub fn file_name(&self) -> &str {
-        file_name(&self.path)
+        file_name(self.pattern())
+    }
+
+    /// The path without what comes along when it is pasted: spaces, and the quotes of Explorer's "Copy as path".
+    fn pattern(&self) -> &str {
+        self.path.trim().trim_matches('"')
     }
 
     pub fn matches(&self, exe: &str) -> bool {
-        if self.name_only { same(self.file_name(), file_name(exe)) } else { same(&self.path, exe) }
+        let pattern = self.pattern();
+        if self.name_only || !pattern.contains(['\\', '/']) {
+            wildcard_match(file_name(pattern), file_name(exe))
+        } else {
+            wildcard_match(pattern, exe)
+        }
     }
 }
 
-/// Windows compares file names without regard to case.
-fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+/// Whether `text` fits a pattern with `*` (any characters, or none) and `?` (exactly one). As in Windows' file names, case does not
+/// count and neither does the kind of slash. Neither wildcard can be part of a file name, so there is nothing to escape.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let chars = |s: &str| -> Vec<char> { s.to_lowercase().replace('/', "\\").chars().collect() };
+    let (pattern, text) = (chars(pattern), chars(text));
+    let (mut p, mut t) = (0, 0);
+    // The last `*`, and how far into the text it reaches: where to go on when what follows it does not fit. Only the last one is
+    // ever worth another try, so this takes at most pattern × text steps.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|&c| c == '?' || c == text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((at, reach)) = star {
+            star = Some((at, reach + 1));
+            p = at + 1;
+            t = reach + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
 }
 
 pub fn file_name(path: &str) -> &str {
@@ -137,7 +171,7 @@ impl Config {
         self.exclude.iter().any(|e| e.matches(exe))
     }
 
-    /// Adds an application unless the list has it already. Tells whether it was added.
+    /// Adds an application unless an entry covers it already. Tells whether it was added.
     pub fn add_exclusion(&mut self, path: String) -> bool {
         if self.excludes(&path) {
             return false;
@@ -234,6 +268,55 @@ mod tests {
         let by_name = Exclusion { name_only: true, ..by_path };
         assert!(by_name.matches(r"D:\Other\foo.exe"));
         assert!(!by_name.matches(r"D:\Other\foo2.exe"));
+    }
+
+    #[test]
+    fn wildcards() {
+        for (pattern, text, fits) in [
+            ("", "", true),
+            ("", "a", false),
+            ("*", "", true),
+            ("*", "anything", true),
+            ("?", "", false),
+            ("?", "あ", true),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            ("a*c", "ac", true),
+            ("a*c", "abcbc", true),
+            ("a*c", "abcb", false),
+            ("*ab*ab", "abxabab", true),
+            ("*.exe", "FOO.EXE", true),
+            ("abc**", "abc", true),
+            ("abc", "abcd", false),
+        ] {
+            assert_eq!(wildcard_match(pattern, text), fits, "{pattern:?} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn exclusions_take_wildcards() {
+        let matches = |path: &str, name_only, exe: &str| Exclusion { path: path.into(), name_only }.matches(exe);
+        // across folders
+        assert!(matches(r"C:\Games\*", false, r"c:\games\Foo\bin\foo.exe"));
+        assert!(!matches(r"C:\Games\*", false, r"C:\Games2\foo.exe"));
+        assert!(matches(r"*\Discord\app-*\Discord.exe", false, r"C:\Users\a\AppData\Local\Discord\app-1.0.9180\Discord.exe"));
+        assert!(matches("C:/Tools/tool?.exe", false, r"C:\Tools\tool7.exe"));
+        // a name without a folder, and the box "by name only"
+        assert!(matches("note*.exe", false, r"C:\Windows\notepad.exe"));
+        assert!(matches(r"D:\old\note*.exe", true, r"C:\Windows\notepad.exe"));
+        assert!(!matches(r"D:\old\note*.exe", false, r"C:\Windows\notepad.exe"));
+        // pasted from Explorer
+        assert!(matches(" \"C:\\a b\\c.exe\" ", false, r"C:\a b\c.exe"));
+        // a line the user has emptied stands for nothing
+        assert!(!matches("", false, r"C:\a.exe"));
+        assert!(!matches("", true, r"C:\a.exe"));
+    }
+
+    #[test]
+    fn an_application_covered_by_a_pattern_is_not_listed_again() {
+        let mut c = Config { exclude: vec![Exclusion { path: r"C:\Games\*".into(), name_only: false }], ..Default::default() };
+        assert!(!c.add_exclusion(r"C:\Games\a\a.exe".into()));
+        assert!(c.add_exclusion(r"D:\a.exe".into()));
     }
 
     #[test]
