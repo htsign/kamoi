@@ -1,0 +1,71 @@
+//! snapfade: snaps windows when they are dropped, shows their size while they are resized, and dims the displays not in use.
+//!
+//! One program in two roles. `snapfade --background` is the resident part (`win::engine`), which draws nothing but the size and
+//! the shade. Started any other way it opens the settings window, and starts the resident part first if it does not run. The
+//! two are separate processes so that the resident one never loads a GUI toolkit or OpenGL. `snapfade --quit` ends both
+//! (build.cmd replaces the program that way).
+
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+// On other systems only the parts without Windows in them are compiled, for their tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+mod config;
+mod geometry;
+#[cfg(windows)]
+mod settings_ui;
+#[cfg(windows)]
+mod win;
+
+#[cfg(windows)]
+const BACKGROUND_ARG: &str = "--background";
+#[cfg(windows)]
+const SETTINGS_ARG: &str = "--settings";
+#[cfg(windows)]
+const QUIT_ARG: &str = "--quit";
+
+#[cfg(windows)]
+fn config_path() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    config::path_for(exe.parent().unwrap_or(std::path::Path::new(".")))
+}
+
+#[cfg(windows)]
+fn main() {
+    // (rustyfiles opens an add-on with arguments of its own, such as `--theme dark`: those mean the settings window too)
+    let result = match std::env::args().nth(1).as_deref() {
+        Some(BACKGROUND_ARG) => win::engine::run(),
+        Some(QUIT_ARG) => win::quit(),
+        _ => settings_ui::run(),
+    };
+    if let Err(e) = result {
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("snapfade").set_description(e).show();
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("snapfade runs on Windows only");
+    std::process::exit(1);
+}
+
+#[cfg(all(test, windows))]
+mod icon_tests {
+    const ICO: &[u8] = include_bytes!("../assets/icon.ico");
+
+    #[test]
+    fn the_icon_has_every_size_as_a_png_of_that_size() {
+        let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
+        let sizes: Vec<u32> = ICO[6..6 + 16 * count]
+            .chunks(16)
+            .map(|e| {
+                let at = u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize;
+                let png = &ICO[at..];
+                assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+                let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+                assert_eq!(width, if e[0] == 0 { 256 } else { u32::from(e[0]) });
+                width
+            })
+            .collect();
+        assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 256]);
+    }
+}

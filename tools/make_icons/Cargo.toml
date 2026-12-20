@@ -1,0 +1,13 @@
+[package]
+name = "make_icons"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Regenerates the app icon assets (.ico and the window PNG) from the SVG sources."
+
+# Own workspace root: `cargo build` at the repository root does not compile this tool.
+[workspace]
+
+[dependencies]
+# No text or raster-image support; main.rs rejects <text>, <image> and <foreignObject>.
+resvg = { version = "0.51", default-features = false }
