@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "snapfade"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "eframe",
  "rfd",

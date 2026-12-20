@@ -71,9 +71,9 @@ pub fn tell_engine_to_reload() {
 }
 
 /// Starts this program once more with `arg`.
-pub fn spawn_self(arg: &str) -> Result<(), String> {
+pub fn spawn_self(arg: &str) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).arg(arg).spawn().map(drop).map_err(|e| e.to_string())
+    std::process::Command::new(exe).arg(arg).spawn().map_err(|e| e.to_string())
 }
 
 /// The settings window, if it is open.

@@ -20,10 +20,11 @@ const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x7D, 0xE1);
 /// How long a change waits for further ones, so that dragging a slider shows its effect without writing at every step.
 const SAVE_AFTER: Duration = Duration::from_millis(120);
 
+/// How long the resident process may take to come up. A start through the Task Scheduler goes through several hands.
+const STARTS_WITHIN: Duration = Duration::from_secs(10);
+
 pub fn run() -> Result<(), String> {
-    if !win::engine_runs() {
-        win::spawn_self(crate::BACKGROUND_ARG)?;
-    }
+    let starting = if win::engine_runs() { None } else { Some(Starting::now()?) };
     if bring_open_window_to_front() {
         return Ok(());
     }
@@ -36,7 +37,7 @@ pub fn run() -> Result<(), String> {
             .with_min_inner_size([440.0, 360.0]),
         ..Default::default()
     };
-    eframe::run_native("snapfade", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx))))).map_err(|e| e.to_string())
+    eframe::run_native("snapfade", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, starting))))).map_err(|e| e.to_string())
 }
 
 fn bring_open_window_to_front() -> bool {
@@ -47,6 +48,18 @@ fn bring_open_window_to_front() -> bool {
         }
         SetForegroundWindow(hwnd);
         true
+    }
+}
+
+/// The resident process on its way up.
+struct Starting {
+    process: std::process::Child,
+    since: Instant,
+}
+
+impl Starting {
+    fn now() -> Result<Self, String> {
+        Ok(Self { process: win::spawn_self(crate::BACKGROUND_ARG)?, since: Instant::now() })
     }
 }
 
@@ -65,7 +78,9 @@ struct App {
     filter: String,
     picker: Option<Picker>,
     picked: Option<String>,
+    /// Or is about to.
     engine_runs: bool,
+    starting: Option<Starting>,
     engine_is_elevated: bool,
     /// Whether `win::accept` has been called for the window, which exists only after `new`.
     accepts_close: bool,
@@ -73,7 +88,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(ctx: &egui::Context, starting: Option<Starting>) -> Self {
         set_fonts(ctx);
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = vec2(8.0, 8.0);
@@ -104,8 +119,8 @@ impl App {
             filter: String::new(),
             picker: None,
             picked: None,
-            // (it may have been started a moment ago and have no window yet)
             engine_runs: true,
+            starting,
             engine_is_elevated: win::engine_is_elevated() == Some(true),
             accepts_close: false,
             engine_checked: Instant::now(),
@@ -147,11 +162,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.engine_checked.elapsed() > Duration::from_secs(1) {
-            self.engine_checked = Instant::now();
-            let elevated = win::engine_is_elevated();
-            // (while it is being restarted it is missing for a moment)
-            self.engine_runs = elevated.is_some() || self.admin_change.is_some();
-            self.engine_is_elevated = elevated == Some(true);
+            self.check_engine();
         }
         if !self.accepts_close
             && let Some(hwnd) = win::settings_window()
@@ -188,16 +199,43 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn check_engine(&mut self) {
+        self.engine_checked = Instant::now();
+        let elevated = win::engine_is_elevated();
+        self.engine_is_elevated = elevated == Some(true);
+        if elevated.is_some() {
+            self.starting = None;
+        }
+        let coming = self.starting.as_mut().is_some_and(|s| match s.process.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let code = status.code().unwrap_or_default();
+                    self.error = Some(format!("常駐プロセスが異常終了しました (0x{code:08X})"));
+                }
+                false
+            }
+            _ => s.since.elapsed() < STARTS_WITHIN,
+        });
+        if !coming {
+            self.starting = None;
+        }
+        // (while it is being restarted with other rights it is missing for a moment)
+        self.engine_runs = elevated.is_some() || coming || self.admin_change.is_some();
+    }
+
     fn banners(&mut self, ui: &mut Ui) {
         if !self.engine_runs {
             banner(ui, |ui| {
                 ui.label("常駐していないため、設定は保存されるだけで効きません。");
                 if ui.button("常駐を開始").clicked() {
-                    if let Err(e) = win::spawn_self(crate::BACKGROUND_ARG) {
-                        self.error = Some(e);
+                    match Starting::now() {
+                        Ok(starting) => {
+                            self.starting = Some(starting);
+                            self.engine_runs = true;
+                            self.error = None;
+                        }
+                        Err(e) => self.error = Some(format!("常駐を開始できませんでした。\n{e}")),
                     }
-                    self.engine_runs = true;
-                    self.engine_checked = Instant::now();
                 }
             });
         }
@@ -446,8 +484,7 @@ impl App {
         let (state, error) = admin_state();
         self.admin = state;
         self.error = result.err().and_then(admin::Error::message).or(error);
-        self.engine_runs = win::engine_runs();
-        self.engine_is_elevated = win::engine_is_elevated() == Some(true);
+        self.check_engine();
     }
 }
 

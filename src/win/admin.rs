@@ -7,6 +7,7 @@
 //! Adding and removing the task needs administrator rights. Both are done by this program started once more through UAC
 //! (`--admin-on`, `--admin-off`), which also restarts the resident process, so one prompt is enough.
 
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::time::Duration;
 
@@ -178,19 +179,19 @@ impl Scheduler {
         Ok(Self { root, task_name: BSTR::from(format!("snapfade-{sid}")), sid, _com: com })
     }
 
-    fn find(&self) -> Result<Option<IRegisteredTask>, Error> {
+    fn find(&self) -> Result<Option<Task<'_>>, Error> {
         match unsafe { self.root.GetTask(&self.task_name) } {
-            Ok(task) => Ok(Some(task)),
+            Ok(task) => Ok(Some(Task { task, _scheduler: PhantomData })),
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    fn register(&self, highest: bool) -> Result<IRegisteredTask, Error> {
+    fn register(&self, highest: bool) -> Result<Task<'_>, Error> {
         let exe = std::env::current_exe().map_err(|e| Error::Windows(HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32)))?;
         let xml = task_xml(&exe.display().to_string(), crate::TASK_ARG, &self.sid, highest);
         let none = VARIANT::default();
-        Ok(unsafe {
+        let task = unsafe {
             self.root.RegisterTask(
                 &self.task_name,
                 &BSTR::from(xml),
@@ -200,7 +201,8 @@ impl Scheduler {
                 TASK_LOGON_INTERACTIVE_TOKEN,
                 &none,
             )?
-        })
+        };
+        Ok(Task { task, _scheduler: PhantomData })
     }
 
     fn delete(&self) -> Result<(), Error> {
@@ -208,6 +210,32 @@ impl Scheduler {
             Err(e) if e.code() != ERROR_FILE_NOT_FOUND.to_hresult() => Err(e.into()),
             _ => Ok(()),
         }
+    }
+}
+
+/// A registered task. It borrows the scheduler because the end of COM takes the code behind the task with it.
+struct Task<'a> {
+    task: IRegisteredTask,
+    _scheduler: PhantomData<&'a Scheduler>,
+}
+
+impl Task<'_> {
+    /// The program that it starts.
+    fn command(&self) -> windows::core::Result<String> {
+        let mut path = BSTR::new();
+        unsafe { self.task.Definition()?.Actions()?.get_Item(1)?.cast::<IExecAction>()?.Path(&mut path)? };
+        Ok(path.to_string())
+    }
+
+    fn state(&self) -> State {
+        // (a task that cannot be read is still there, and the user must be able to switch it off)
+        let Some(path) = self.command().ok().filter(|p| !p.is_empty()) else { return State::Elsewhere(None) };
+        let ours = std::env::current_exe().unwrap_or_default().display().to_string();
+        if path.to_lowercase() == ours.to_lowercase() { State::On } else { State::Elsewhere(Some(path)) }
+    }
+
+    fn run(&self) -> windows::core::Result<()> {
+        unsafe { self.task.Run(&VARIANT::default()) }.map(drop)
     }
 }
 
@@ -258,31 +286,23 @@ fn escape(text: &str) -> String {
 // ---- What the rest of the program uses -----------------------------------------------------------------------------
 
 pub fn state() -> Result<State, Error> {
-    let Some(task) = Scheduler::connect()?.find()? else { return Ok(State::Off) };
-    // (a task that cannot be read is still there, and the user must be able to switch it off)
-    let Some(path) = command_of(&task).ok().filter(|p| !p.is_empty()) else { return Ok(State::Elsewhere(None)) };
-    let ours = std::env::current_exe().unwrap_or_default().display().to_string();
-    Ok(if path.to_lowercase() == ours.to_lowercase() { State::On } else { State::Elsewhere(Some(path)) })
+    let scheduler = Scheduler::connect()?;
+    Ok(scheduler.find()?.map_or(State::Off, |task| task.state()))
 }
 
-fn command_of(task: &IRegisteredTask) -> windows::core::Result<String> {
-    let mut path = BSTR::new();
-    unsafe { task.Definition()?.Actions()?.get_Item(1)?.cast::<IExecAction>()?.Path(&mut path)? };
-    Ok(path.to_string())
-}
-
-/// Hands a start without administrator rights over to the task. `false` if there is no task of this copy, or it does not run:
-/// the caller then goes on with the rights it has.
+/// Hands a start without administrator rights over to the task. `false` if there is no task of this copy, or it does not bring
+/// the resident process up: the caller then goes on with the rights it has.
 pub fn hand_over() -> bool {
     let run = || -> Result<bool, Error> {
-        if is_elevated() || state()? != State::On {
+        if is_elevated() {
             return Ok(false);
         }
-        let Some(task) = Scheduler::connect()?.find()? else { return Ok(false) };
-        unsafe { task.Run(&VARIANT::default())? };
-        Ok(true)
+        let scheduler = Scheduler::connect()?;
+        let Some(task) = scheduler.find()?.filter(|t| t.state() == State::On) else { return Ok(false) };
+        task.run()?;
+        Ok(wait_for_engine())
     };
-    run().unwrap_or(false)
+    super::engine_runs() || run().unwrap_or(false)
 }
 
 /// Adds or removes the task and restarts the resident process accordingly. Shows the UAC prompt if it has to, and waits: not for
@@ -332,7 +352,7 @@ fn set_elevated(on: bool, for_sid: &str) -> Result<(), Error> {
     // (registered before anything is stopped: if it fails, all stays as it was)
     let task = scheduler.register(on)?;
     let _ = super::close(super::engine_window);
-    let started = unsafe { task.Run(&VARIANT::default()) }.is_ok() && wait_for_engine();
+    let started = task.run().is_ok() && wait_for_engine();
     if !on {
         // The same task, without the rights, has just been used to start the resident process: a child of this process would have
         // inherited them. Deleting a task leaves the program that it has started alone.
