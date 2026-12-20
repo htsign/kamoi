@@ -1,16 +1,17 @@
 //! The settings window. Every change is saved and takes effect at once; there is no "Apply".
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Slider,
     Stroke, StrokeKind, Ui, Vec2, vec2,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE};
 
 use crate::config::{Config, DARKNESS, DISTANCE, FADE_MS, SuspendKey};
 use crate::win::picker::Picker;
-use crate::win::{self, autostart, windows};
+use crate::win::{self, admin, autostart, windows};
 
 pub const TITLE: &str = "snapfade 設定";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
@@ -31,7 +32,7 @@ pub fn run() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(icon)
-            .with_inner_size([520.0, 760.0])
+            .with_inner_size([520.0, 800.0])
             .with_min_inner_size([440.0, 360.0]),
         ..Default::default()
     };
@@ -54,6 +55,9 @@ struct App {
     saved: Config,
     changed_at: Option<Instant>,
     autostart: bool,
+    admin: admin::State,
+    /// The change of `admin` under way, and where its outcome will arrive.
+    admin_change: Option<(bool, mpsc::Receiver<Result<(), admin::Error>>)>,
     error: Option<String>,
     /// What the last try to add an application came to.
     note: Option<String>,
@@ -62,6 +66,9 @@ struct App {
     picker: Option<Picker>,
     picked: Option<String>,
     engine_runs: bool,
+    engine_is_elevated: bool,
+    /// Whether `win::accept` has been called for the window, which exists only after `new`.
+    accepts_close: bool,
     engine_checked: Instant,
 }
 
@@ -83,12 +90,15 @@ impl App {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(format!("設定ファイルを読めませんでした。ここで設定を変えると上書きされます。\n{e}"))),
         };
+        let (admin, admin_error) = admin_state();
         Self {
             saved: config.clone(),
             config,
             changed_at: None,
             autostart: autostart::is_on(),
-            error,
+            admin,
+            admin_change: None,
+            error: error.or(admin_error),
             note: None,
             running: None,
             filter: String::new(),
@@ -96,6 +106,8 @@ impl App {
             picked: None,
             // (it may have been started a moment ago and have no window yet)
             engine_runs: true,
+            engine_is_elevated: win::engine_is_elevated() == Some(true),
+            accepts_close: false,
             engine_checked: Instant::now(),
         }
     }
@@ -136,8 +148,19 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if self.engine_checked.elapsed() > Duration::from_secs(1) {
             self.engine_checked = Instant::now();
-            self.engine_runs = win::engine_runs();
+            let elevated = win::engine_is_elevated();
+            // (while it is being restarted it is missing for a moment)
+            self.engine_runs = elevated.is_some() || self.admin_change.is_some();
+            self.engine_is_elevated = elevated == Some(true);
         }
+        if !self.accepts_close
+            && let Some(hwnd) = win::settings_window()
+        {
+            // (for `--quit` without administrator rights while this window has them)
+            win::accept(hwnd, WM_CLOSE);
+            self.accepts_close = true;
+        }
+        self.finish_admin_change();
         ctx.request_repaint_after(Duration::from_secs(1));
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -344,8 +367,83 @@ impl App {
                     }
                 }
             });
+            self.admin_rows(ui);
         });
         ui.label(RichText::new(format!("snapfade {}　設定: {}", env!("CARGO_PKG_VERSION"), crate::config_path().display())).weak().size(11.0));
+    }
+}
+
+impl App {
+    fn admin_rows(&mut self, ui: &mut Ui) {
+        ui.separator();
+        let changing = self.admin_change.as_ref().map(|(on, _)| *on);
+        let is_on = changing.unwrap_or(self.admin != admin::State::Off);
+        let mut on = is_on;
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.add_enabled_ui(changing.is_none(), |ui| switch(ui, &mut on));
+            if changing.is_some() {
+                ui.spinner();
+            }
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label("常に管理者権限で常駐する");
+                ui.label(RichText::new("管理者権限で動くアプリのウィンドウにも効くようになります").weak().size(12.0));
+            });
+        });
+        let mut register_again = false;
+        if changing.is_none() {
+            let note = match &self.admin {
+                admin::State::Off if self.engine_runs && self.engine_is_elevated => Some("今回は管理者権限で動いています".to_owned()),
+                admin::State::Off => None,
+                admin::State::On if !self.engine_runs => None,
+                admin::State::On if self.engine_is_elevated => Some("管理者権限で動いています".to_owned()),
+                admin::State::On => Some("通常の権限で動いています。一度終了して、起動し直してください".to_owned()),
+                admin::State::Elsewhere(path) => {
+                    Some(match path {
+                        Some(path) => format!("別の場所の snapfade が登録されています: {path}"),
+                        None => "登録されている内容を読めません".to_owned(),
+                    })
+                }
+            };
+            if let Some(note) = note {
+                ui.label(RichText::new(note).weak().size(12.0));
+            }
+            if matches!(self.admin, admin::State::Elsewhere(_)) {
+                register_again = ui.button("この snapfade で登録し直す").clicked();
+            }
+        }
+        if on != is_on || register_again {
+            self.change_admin(on, ui.ctx());
+        }
+    }
+
+    fn change_admin(&mut self, on: bool, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.error = None;
+        self.admin_change = Some((on, receiver));
+        std::thread::spawn(move || {
+            let _ = sender.send(admin::set(on));
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_admin_change(&mut self) {
+        let Some((_, receiver)) = &self.admin_change else { return };
+        let Ok(result) = receiver.try_recv() else { return };
+        self.admin_change = None;
+        let (state, error) = admin_state();
+        self.admin = state;
+        self.error = result.err().and_then(admin::Error::message).or(error);
+        self.engine_runs = win::engine_runs();
+        self.engine_is_elevated = win::engine_is_elevated() == Some(true);
+    }
+}
+
+fn admin_state() -> (admin::State, Option<String>) {
+    match admin::state() {
+        Ok(state) => (state, None),
+        Err(e) => (admin::State::Off, e.message()),
     }
 }
 

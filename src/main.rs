@@ -3,7 +3,7 @@
 //! One program in two roles. `snapfade --background` is the resident part (`win::engine`), which draws nothing but the size and
 //! the shade. Started any other way it opens the settings window, and starts the resident part first if it does not run. The
 //! two are separate processes so that the resident one never loads a GUI toolkit or OpenGL. `snapfade --quit` ends both
-//! (build.cmd replaces the program that way).
+//! (build.cmd replaces the program that way). The remaining arguments belong to `win::admin`.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 // On other systems only the parts without Windows in them are compiled, for their tests.
@@ -22,6 +22,14 @@ const BACKGROUND_ARG: &str = "--background";
 const SETTINGS_ARG: &str = "--settings";
 #[cfg(windows)]
 const QUIT_ARG: &str = "--quit";
+/// The resident part as the scheduled task starts it. Not `--background`, which hands over to that task: should the task ever
+/// start without administrator rights, the two would start each other without end.
+#[cfg(windows)]
+const TASK_ARG: &str = "--task";
+#[cfg(windows)]
+const ADMIN_ON_ARG: &str = "--admin-on";
+#[cfg(windows)]
+const ADMIN_OFF_ARG: &str = "--admin-off";
 
 #[cfg(windows)]
 fn config_path() -> std::path::PathBuf {
@@ -32,8 +40,11 @@ fn config_path() -> std::path::PathBuf {
 #[cfg(windows)]
 fn main() {
     // (rustyfiles opens an add-on with arguments of its own, such as `--theme dark`: those mean the settings window too)
-    let result = match std::env::args().nth(1).as_deref() {
-        Some(BACKGROUND_ARG) => win::engine::run(),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some(BACKGROUND_ARG) if win::admin::hand_over() => Ok(()),
+        Some(BACKGROUND_ARG | TASK_ARG) => win::engine::run(),
+        Some(arg @ (ADMIN_ON_ARG | ADMIN_OFF_ARG)) => win::admin::main(arg == ADMIN_ON_ARG, args.get(1).map_or("", String::as_str)),
         Some(QUIT_ARG) => win::quit(),
         _ => settings_ui::run(),
     };

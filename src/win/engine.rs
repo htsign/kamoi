@@ -22,11 +22,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::dim::Dimmer;
 use super::size_tip::SizeTip;
-use super::{autostart, tray, wide, windows};
+use super::{admin, autostart, tray, wide, windows};
 use crate::config::{Config, SuspendKey};
 use crate::geometry::{self, Gesture, Rect};
 
 pub const CLASS: &str = "snapfade.engine";
+/// The title of the engine's window when it has administrator rights.
+pub const ELEVATED_TITLE: &str = "elevated";
 /// The settings file has changed.
 pub const WM_RELOAD: u32 = WM_APP + 1;
 pub const WM_TRAY: u32 = WM_APP + 2;
@@ -68,6 +70,8 @@ thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
     /// The engine's window, for the one function that must not depend on whether the engine is borrowed.
     static WINDOW: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    /// Explorer sends it after it has restarted: its notification area is empty then.
+    static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
 }
 
 fn with_engine<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
@@ -89,11 +93,12 @@ pub fn run() -> Result<(), String> {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), ..Default::default() };
         RegisterClassW(&wc);
         Dimmer::register_class();
+        let title = wide(if admin::is_elevated() { ELEVATED_TITLE } else { "" });
         // (a hidden top-level window, not a message-only one: those get no broadcasts such as WM_DISPLAYCHANGE)
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            std::ptr::null(),
+            title.as_ptr(),
             WS_POPUP,
             0,
             0,
@@ -106,6 +111,9 @@ pub fn run() -> Result<(), String> {
         );
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
+        }
+        for message in [WM_RELOAD, WM_CLOSE, WM_TRAY, TASKBAR_CREATED.with(|m| *m)] {
+            super::accept(hwnd, message);
         }
         WINDOW.set(hwnd);
         autostart::refresh();
@@ -131,10 +139,6 @@ pub fn run() -> Result<(), String> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    thread_local! {
-        // Explorer sends it after it has restarted: its notification area is empty then.
-        static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
-    }
     match msg {
         WM_EVENT => drop(with_engine(|e| e.on_event(wparam as u32, lparam as HWND))),
         WM_TIMER => drop(with_engine(|e| e.on_timer(wparam))),

@@ -1,5 +1,6 @@
 //! Everything that talks to Windows.
 
+pub mod admin;
 pub mod autostart;
 mod dim;
 pub mod engine;
@@ -9,7 +10,9 @@ mod tray;
 pub mod windows;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetCursorPos, PostMessageW, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ChangeWindowMessageFilterEx, FindWindowW, GetCursorPos, GetWindowTextW, MSGFLT_ALLOW, PostMessageW, WM_CLOSE,
+};
 
 use crate::geometry::Rect;
 
@@ -45,6 +48,21 @@ pub fn engine_runs() -> bool {
     engine_window().is_some()
 }
 
+/// Whether the resident process has administrator rights; `None` if it does not run. It says so in the title of its window, which
+/// any process may read, unlike its token.
+pub fn engine_is_elevated() -> Option<bool> {
+    let mut buf = [0u16; 32];
+    let hwnd = engine_window()?;
+    unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    Some(from_wide(&buf) == engine::ELEVATED_TITLE)
+}
+
+/// Lets a message through to a window of ours from processes with lesser rights. Without it, what they send to an elevated process
+/// is dropped: our own settings window's messages, and Explorer's about the notification area.
+pub fn accept(hwnd: HWND, message: u32) {
+    unsafe { ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut()) };
+}
+
 /// Tells the resident process that the settings file has changed.
 pub fn tell_engine_to_reload() {
     if let Some(hwnd) = engine_window() {
@@ -66,17 +84,19 @@ pub fn settings_window() -> Option<HWND> {
 
 /// Ends the resident process and the settings window, and waits until both are gone.
 pub fn quit() -> Result<(), String> {
+    if close(engine_window) && close(settings_window) { Ok(()) } else { Err("起動中の snapfade を終了できませんでした。".into()) }
+}
+
+/// Asks a window to close and waits until it and its process are gone. Tells whether they are.
+fn close(find: fn() -> Option<HWND>) -> bool {
     for _ in 0..50 {
-        let open: Vec<HWND> = [engine_window(), settings_window()].into_iter().flatten().collect();
-        if open.is_empty() {
+        let Some(hwnd) = find() else {
             // (the window goes a moment before its process does)
             std::thread::sleep(std::time::Duration::from_millis(300));
-            return Ok(());
-        }
-        for hwnd in open {
-            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-        }
+            return true;
+        };
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Err("起動中の snapfade を終了できませんでした。".into())
+    false
 }
