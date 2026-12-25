@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::{cursor, wide, windows};
 use crate::geometry::Rect;
 
-const CLASS: &str = "snapfade.pickframe";
+const CLASS: &str = "kamoi.pickframe";
 const COLOR: u32 = 0x0000_A5FF; // 0x00BBGGRR
 const THICKNESS: i32 = 4;
 

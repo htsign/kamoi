@@ -13,7 +13,7 @@ use crate::config::{Config, DARKNESS, DISTANCE, FADE_MS, SuspendKey};
 use crate::win::picker::Picker;
 use crate::win::{self, admin, autostart, windows};
 
-pub const TITLE: &str = "snapfade 設定";
+pub const TITLE: &str = "kamoi 設定";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x7D, 0xE1);
 
@@ -37,7 +37,7 @@ pub fn run() -> Result<(), String> {
             .with_min_inner_size([440.0, 360.0]),
         ..Default::default()
     };
-    eframe::run_native("snapfade", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, starting))))).map_err(|e| e.to_string())
+    eframe::run_native("kamoi", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, starting))))).map_err(|e| e.to_string())
 }
 
 fn bring_open_window_to_front() -> bool {
@@ -435,9 +435,7 @@ impl App {
             });
             self.admin_rows(ui);
         });
-        ui.label(
-            RichText::new(format!("snapfade {}　設定: {}", env!("CARGO_PKG_VERSION"), crate::config_path().display())).weak().size(11.0),
-        );
+        ui.label(RichText::new(format!("kamoi {}　設定: {}", env!("CARGO_PKG_VERSION"), crate::config_path().display())).weak().size(11.0));
     }
 }
 
@@ -467,7 +465,7 @@ impl App {
                 admin::State::On if self.engine_is_elevated => Some("管理者権限で動いています".to_owned()),
                 admin::State::On => Some("通常の権限で動いています。一度終了して、起動し直してください".to_owned()),
                 admin::State::Elsewhere(path) => Some(match path {
-                    Some(path) => format!("別の場所の snapfade が登録されています: {path}"),
+                    Some(path) => format!("別の場所の kamoi が登録されています: {path}"),
                     None => "登録されている内容を読めません".to_owned(),
                 }),
             };
@@ -475,7 +473,7 @@ impl App {
                 ui.label(RichText::new(note).weak().size(12.0));
             }
             if matches!(self.admin, admin::State::Elsewhere(_)) {
-                register_again = ui.button("この snapfade で登録し直す").clicked();
+                register_again = ui.button("この kamoi で登録し直す").clicked();
             }
         }
         if on != is_on || register_again {

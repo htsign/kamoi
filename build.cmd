@@ -15,12 +15,12 @@ if errorlevel 1 goto failed
 
 if not exist dist mkdir dist
 rem A running copy cannot be replaced: ask it to quit first.
-if exist dist\snapfade.exe start /wait "" dist\snapfade.exe --quit
-copy /y target\release\snapfade.exe dist\snapfade.exe >nul
+if exist dist\kamoi.exe start /wait "" dist\kamoi.exe --quit
+copy /y target\release\kamoi.exe dist\kamoi.exe >nul
 if errorlevel 1 goto failed
 
 echo.
-echo Done: %CD%\dist\snapfade.exe
+echo Done: %CD%\dist\kamoi.exe
 pause
 exit /b 0
 

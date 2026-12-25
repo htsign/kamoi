@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const FILE_NAME: &str = "snapfade.toml";
+pub const FILE_NAME: &str = "kamoi.toml";
 
 pub const DISTANCE: std::ops::RangeInclusive<i32> = 1..=100;
 pub const DARKNESS: std::ops::RangeInclusive<u8> = 5..=95;
@@ -219,7 +219,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("snapfade-test-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kamoi-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

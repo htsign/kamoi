@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::windows;
 use super::{cursor, wide};
 
-const CLASS: &str = "snapfade.sizetip";
+const CLASS: &str = "kamoi.sizetip";
 const BACKGROUND: u32 = 0x0026_2320; // 0x00BBGGRR
 const FOREGROUND: u32 = 0x00F5_F2F0;
 

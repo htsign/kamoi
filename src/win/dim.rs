@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::windows::{self, Monitor};
 use super::{cursor, wide};
 
-const CLASS: &str = "snapfade.shade";
+const CLASS: &str = "kamoi.shade";
 
 struct Shade {
     hwnd: HWND,

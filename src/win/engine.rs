@@ -26,7 +26,7 @@ use super::{admin, autostart, tray, wide, windows};
 use crate::config::{Config, SuspendKey};
 use crate::geometry::{self, Gesture, Rect};
 
-pub const CLASS: &str = "snapfade.engine";
+pub const CLASS: &str = "kamoi.engine";
 /// The title of the engine's window when it has administrator rights.
 pub const ELEVATED_TITLE: &str = "elevated";
 /// The settings file has changed.
@@ -81,7 +81,7 @@ fn with_engine<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
 /// Runs until the user quits. Returns at once if the engine runs already.
 pub fn run() -> Result<(), String> {
     unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, wide(r"Local\snapfade.engine").as_ptr());
+        let mutex = CreateMutexW(std::ptr::null(), 0, wide(r"Local\kamoi.engine").as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
