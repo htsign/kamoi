@@ -1,8 +1,8 @@
 # On every push to main (or master; "main" below stands for either): merge main back into develop through a pull request, so a
 # change that went straight into main (a hotfix) is not lost. .github/scripts/backport_merge.py merges main into a branch cut from
 # develop and works out the version in the files that project_version.py names. Without conflicts, the merge result is built and
-# tested by build.yml and then merged with a merge commit; with conflicts outside the version lines, the pull request is left open
-# for a person to resolve.
+# tested by build.yml and then merged with a merge commit; with conflicts that the script leaves to a person, the pull request is
+# left open for a person to resolve.
 # Needs the repository setting "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
 name: Backport
 
@@ -53,7 +53,7 @@ jobs:
 
       # The branch of a merge result is named after both commits it is made of, so that a run for a newer develop never has to
       # overwrite the branch of an older one. The branch of a conflict points at main itself, named after main only.
-      # Exit status of backport_merge.py: 0 merged (the new version is on stdout), 2 conflicts outside the version lines,
+      # Exit status of backport_merge.py: 0 merged (the new version is on stdout), 2 conflicts that a person has to resolve,
       # 3 nothing to backport (e.g. right after a release, when develop already holds main), anything else is an error.
       - name: Merge main into a backport branch
         id: merge

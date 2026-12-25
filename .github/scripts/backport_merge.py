@@ -9,7 +9,8 @@ Exit status:
      command or file operation, a merge already in progress, uncommitted changes in the index or in tracked files);
      the message is printed to stderr. A merge this script has started is aborted; a merge that was already in
      progress is left untouched
-  2  conflicts outside the version lines; the merge is aborted and the conflicted files are printed to stderr
+  2  conflicts outside the version lines, or in the files of project_version when the package name differs between the
+     merge-base, HEAD and MAIN_REF; the merge is aborted and the conflicted files are printed to stderr
   3  nothing to backport (no difference from the merge-base to MAIN_REF)
 """
 import subprocess
@@ -75,13 +76,14 @@ def backport(main_ref):
     if not merge_in_progress():
         sys.exit((merge.stderr or merge.stdout).strip() or f"git merge {main_ref} did not start a merge")
     conflicted = [path for path in git("diff", "-z", "--name-only", "--diff-filter=U").stdout.split("\0") if path]
+    renamed = len({project_version.name(rev) for rev in (merge_base, "HEAD", main_ref)}) > 1
     unresolved = []
     for path in conflicted:
-        if path not in project_version.FILES or not resolve_by_version(path, version):
+        if path not in project_version.FILES or renamed or not resolve_by_version(path, version):
             unresolved.append(path)
     if unresolved:
         git("merge", "--abort")
-        print(f"Conflicts outside the version lines: {' '.join(unresolved)}", file=sys.stderr)
+        print(f"Conflicts that need to be resolved by hand: {' '.join(unresolved)}", file=sys.stderr)
         sys.exit(2)
     for path in project_version.FILES:
         set_version(path, version)

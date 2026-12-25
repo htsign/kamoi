@@ -2,7 +2,7 @@
 
 Usage: python3 project_version.py [REV]
 Prints the version in the working tree, or at the git revision REV. Run at the repository root.
-The workflows and backport_merge.py use only FILES, read and replace, so another language needs only another version of this file.
+The workflows and backport_merge.py use only FILES, read, name and replace, so another language needs only another version of this file.
 """
 import re
 import subprocess
@@ -25,9 +25,18 @@ def package_field(toml, field):
     return m
 
 
-def read(rev=None):
+def manifest_field(field, rev):
     toml = Path("Cargo.toml").read_text(encoding="utf-8") if rev is None else git_show(rev, "Cargo.toml")
-    return package_field(toml, "version").group(1)
+    return package_field(toml, field).group(1)
+
+
+def read(rev=None):
+    return manifest_field("version", rev)
+
+
+def name(rev):
+    """Return the package name at the git revision rev."""
+    return manifest_field("name", rev)
 
 
 def replace(path, text, version):
@@ -35,10 +44,10 @@ def replace(path, text, version):
     if path == "Cargo.toml":
         m = package_field(text, "version")
     else:
-        name = package_field(git_show("HEAD", "Cargo.toml"), "name").group(1)
-        m = re.search(rf'^name = "{re.escape(name)}"\nversion = "([^"]*)"$', text, re.MULTILINE)
+        package = name("HEAD")
+        m = re.search(rf'^name = "{re.escape(package)}"\nversion = "([^"]*)"$', text, re.MULTILINE)
         if not m:
-            raise ValueError(f"Cargo.lock has no package {name}")
+            raise ValueError(f"Cargo.lock has no package {package}")
     return text[: m.start(1)] + version + text[m.end(1) :]
 
 

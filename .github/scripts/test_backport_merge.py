@@ -455,6 +455,36 @@ class BackportMergeTest(unittest.TestCase):
         self.assertIn("Cargo.lock", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_exits_with_2_and_leaves_no_merge_when_the_own_package_was_renamed(self):
+        cases = [
+            ("on develop only", "sample-renamed", "sample-app"),
+            ("on main only", "sample-app", "sample-renamed"),
+            ("on both to the same name", "sample-renamed", "sample-renamed"),
+        ]
+        for name, develop_package, main_package in cases:
+            with self.subTest(name):
+                repo = self.make_repo()
+                repo.git("switch", "--create", "develop")
+                repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.2").replace("sample-app", develop_package))
+                repo.write("Cargo.lock", cargo_lock("0.5.2").replace("sample-app", develop_package))
+                repo.commit("Change on develop")
+                repo.git("switch", "main")
+                repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.1").replace("sample-app", main_package))
+                repo.write("Cargo.lock", cargo_lock("0.5.1").replace("sample-app", main_package))
+                repo.commit("Hotfix")
+                repo.git("switch", "--create", "backport", "develop")
+                head = repo.head()
+
+                result = repo.run_script("main")
+
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(repo.head(), head)
+                self.assertEqual(repo.git("status", "--porcelain"), "")
+                self.assertFalse(repo.has_ref("MERGE_HEAD"))
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Cargo.toml", result.stderr)
+                self.assertIn("Cargo.lock", result.stderr)
+
     def test_exits_with_1_without_a_traceback_when_main_ref_does_not_exist(self):
         repo = self.repo
         repo.git("switch", "--create", "backport")
