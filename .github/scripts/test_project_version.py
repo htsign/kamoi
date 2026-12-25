@@ -67,6 +67,11 @@ class ProjectVersionTest(unittest.TestCase):
 
                 self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
 
+    def test_reads_the_version_when_a_comment_follows_it(self):
+        self.write('[package]\nname = "sample-app"\nversion = "0.5.0"  # comment\n')
+
+        self.assertEqual(project_version.read(), "0.5.0")
+
     def test_fails_when_only_a_dependency_has_a_version(self):
         self.write(NO_OWN_VERSION)
 
@@ -89,14 +94,20 @@ class ProjectVersionTest(unittest.TestCase):
 
         self.assert_fails_without_a_version(self.run_script("no-such-ref"))
 
-    def test_replace_keeps_other_versions_in_and_below_the_package_section(self):
-        def text(version):
-            return (
-                f'[package]\nname = "sample-app"\nrust-version = "0.5.0"\nversion = "{version}"\n'
-                '\n[package.metadata.tool]\nversion = "0.5.0"\n\n[dependencies]\nfoo = { version = "0.5.0" }\n'
-            )
+    def test_replace_changes_only_the_own_version(self):
+        cases = [
+            (
+                "other versions in and below the package section",
+                '[package]\nname = "sample-app"\nrust-version = "0.5.0"\nversion = "{}"\n'
+                '\n[package.metadata.tool]\nversion = "0.5.0"\n\n[dependencies]\nfoo = {{ version = "0.5.0" }}\n',
+            ),
+            ("comment after the version", '[package]\nname = "sample-app"\nversion = "{}"  # comment\n'),
+        ]
+        for name, template in cases:
+            with self.subTest(name):
+                result = project_version.replace("Cargo.toml", template.format("0.5.0"), "0.5.1")
 
-        self.assertEqual(project_version.replace("Cargo.toml", text("0.5.0"), "0.5.1"), text("0.5.1"))
+                self.assertEqual(result, template.format("0.5.1"))
 
     def test_replace_raises_value_error_when_the_own_version_is_missing(self):
         self.commit(cargo_toml("0.5.0"))

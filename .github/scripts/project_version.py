@@ -19,7 +19,7 @@ def git_show(rev, path):
 
 def package_field(toml, field):
     section = PACKAGE.search(toml)
-    m = section and re.compile(rf'^{field} = "([^"]*)"$', re.MULTILINE).search(toml, section.start(1), section.end(1))
+    m = section and re.compile(rf'^{field} = "([^"]*)"[ \t]*(?:#.*)?$', re.MULTILINE).search(toml, section.start(1), section.end(1))
     if not m:
         raise ValueError(f'Cargo.toml has no {field} = "..." in [package]')
     return m
