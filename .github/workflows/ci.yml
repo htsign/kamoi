@@ -1,0 +1,146 @@
+# Pull requests: build and test the merge result (unless only documents change), compare its version with the base branch, and test
+# .github/scripts. Pushes have a workflow of their own, push.yml: a job of this one that a push skips would still report a check, on a
+# commit that can also be the head of a pull request, and a skipped check counts as passed. So never add another trigger here.
+name: CI
+
+on:
+  # No paths filter here: a required check that never starts keeps the pull request pending.
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Look for changes other than documents
+        id: diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # The same files as paths-ignore in push.yml; change both together.
+          changed=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD" -- . ':(exclude)*.md' ':(exclude)LICENSE')
+          echo "$changed"
+          code=true
+          [[ -n "$changed" ]] || code=false
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/build.yml
+
+  version:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare version with the base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          CODE: ${{ needs.changes.outputs.code }}
+        run: |
+          head_v=$(python3 .github/scripts/project_version.py)
+          base_v=$(python3 .github/scripts/project_version.py "origin/$BASE_REF")
+          echo "$BASE_REF $base_v -> merged $head_v"
+          order=$(python3 .github/scripts/semver_cmp.py "$base_v" "$head_v")
+          case "$order" in
+            eq)
+              # Documents alone need no release.
+              if [[ "$BASE_REF" =~ ^(main|master)$ && "$HEAD_REF" == develop && "$CODE" != false ]]; then
+                echo "::error::Version $head_v is already released; bump it on develop before merging into $BASE_REF."
+                exit 1
+              fi
+              echo "::notice::Version is still $head_v, as on $BASE_REF. Bump it if this change is to be released." ;;
+            down) echo "::error::Version $head_v is lower than $base_v on $BASE_REF."; exit 1 ;;
+            up) ;;
+            *) echo "::error::Cannot compare versions ($base_v, $head_v): $order"; exit 1 ;;
+          esac
+
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the scripts
+        run: python3 -m unittest discover --start-directory .github/scripts --pattern 'test_*.py'
+
+  # The only required check of the ruleset, so that the ruleset does not have to follow the job names of build.yml.
+  # backport.yml sets a commit status of the same name.
+  gate:
+    # always(): without it this job is skipped when a job it needs fails, and a skipped required check counts as passed.
+    if: always()
+    needs: [changes, build, version, scripts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          BUILD: ${{ needs.build.result }}
+          VERSION: ${{ needs.version.result }}
+          SCRIPTS: ${{ needs.scripts.result }}
+        run: |
+          echo "changes: $CHANGES (code: $CODE), build: $BUILD, version: $VERSION, scripts: $SCRIPTS"
+          for result in "$CHANGES" "$VERSION" "$SCRIPTS"; do
+            [[ "$result" == success ]] || exit 1
+          done
+          # The build may only be missing because the changes job found nothing but documents.
+          [[ "$BUILD" == success || ( "$BUILD" == skipped && "$CODE" == false ) ]] || exit 1
+
+  release-notes:
+    # Pull requests from forks get a read-only token, which the generate-notes API refuses. Those of Dependabot are left out because
+    # they change the actions, and this job would run the new ones with a token that can write.
+    if: >-
+      (github.base_ref == 'main' || github.base_ref == 'master') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write # required by the generate-notes API; it only returns text and creates nothing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preview release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The same conditions as in the release job of push.yml.
+          dist=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name | startswith("dist-"))] | length')
+          v=$(python3 .github/scripts/project_version.py)
+          if [[ "$dist" == 0 ]] || gh release view "v$v" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::Merging this pull request publishes nothing."
+            exit 0
+          fi
+          {
+            echo "## Release notes preview for v$v"
+            echo
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              --raw-field tag_name="v$v" --raw-field target_commitish="$HEAD_SHA" --jq .body
+          } >> "$GITHUB_STEP_SUMMARY"

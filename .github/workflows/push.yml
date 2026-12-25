@@ -1,0 +1,73 @@
+# Pushes to develop and to main (or master): build again, since merges can combine changes that no pull request has seen together.
+# Pushes to main: also publish the build as a GitHub release when its version has none yet. The release is a job of this workflow,
+# not a workflow of its own, so that a commit is built only once.
+# No job here may be called "gate": the head of a develop -> main pull request is a commit that this workflow has run for, so the
+# result would count for the required check of that pull request.
+name: Push
+
+on:
+  push:
+    branches: [develop, main, master]
+    # The files to skip, not the ones to build: a forgotten entry costs a needless build instead of a missing one.
+    # The changes job of ci.yml holds the same list for pull requests; change both together.
+    paths-ignore:
+      - '**/*.md'
+      - LICENSE
+
+# No concurrency for the whole workflow: a push that waits in a group is cancelled by the next one, and its release with it.
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  # Publishes the artifacts of build.yml named dist-*. A project whose build.yml uploads none publishes nothing.
+  release:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release
+      queue: max # the default cancels a waiting job when another one comes
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir --parents "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          if [[ -z "$(ls)" ]]; then
+            echo "::notice::build.yml uploaded no dist-* artifacts, so there is nothing to publish."
+            exit 0
+          fi
+          v=$(cd "$GITHUB_WORKSPACE" && python3 .github/scripts/project_version.py)
+          draft=$(gh release view "v$v" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null) || draft=none
+          case "$draft" in
+            false) echo "::notice::v$v is already released; nothing to do."; exit 0 ;;
+            true) echo "::error::v$v is still a draft, left by a run that failed while publishing. Delete the draft and re-run this job."; exit 1 ;;
+          esac
+          # gh release create reuses an existing tag and ignores --target, so a stray tag on another commit
+          # would publish the build of this commit under that tag.
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$v" --jq .sha 2> /dev/null) || tag_sha=
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag v$v already points to $tag_sha, not $GITHUB_SHA. Delete the tag or bump the version."
+            exit 1
+          fi
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          pre=()
+          [[ "$v" == *-* ]] && pre=(--prerelease)
+          gh release create "v$v" ./* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$v" --generate-notes "${pre[@]}"

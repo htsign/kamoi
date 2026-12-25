@@ -160,10 +160,7 @@ pub fn file_name(path: &str) -> &str {
 fn has_versioned_folder(path: &str) -> bool {
     let mut folders = path.split(['\\', '/']);
     folders.next_back();
-    folders.any(|f| {
-        f.split(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .any(|run| run.split('.').filter(|n| !n.is_empty()).count() >= 3)
-    })
+    folders.any(|f| f.split(|c: char| !(c.is_ascii_digit() || c == '.')).any(|run| run.split('.').filter(|n| !n.is_empty()).count() >= 3))
 }
 
 impl Config {
@@ -202,9 +199,7 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         let temp = path.with_extension("toml.tmp");
-        std::fs::write(&temp, text)
-            .and_then(|()| std::fs::rename(&temp, path))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path)).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -322,7 +317,12 @@ mod tests {
     #[test]
     fn a_versioned_folder_turns_on_comparison_by_name() {
         assert!(Exclusion::new(r"C:\Users\a\AppData\Local\Discord\app-1.0.9180\Discord.exe".into()).name_only);
-        assert!(Exclusion::new(r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_x64__8wekyb3d8bbwe\CalculatorApp.exe".into()).name_only);
+        assert!(
+            Exclusion::new(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_x64__8wekyb3d8bbwe\CalculatorApp.exe".into()
+            )
+            .name_only
+        );
         assert!(!Exclusion::new(r"C:\Program Files\Mozilla Firefox\firefox.exe".into()).name_only);
         assert!(!Exclusion::new(r"C:\Tools\tool-1.2.3.exe".into()).name_only);
     }

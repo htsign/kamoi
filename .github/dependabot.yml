@@ -1,0 +1,12 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # The same age that a release must have when an action is pinned for the first time.
+    cooldown:
+      default-days: 15
+    groups:
+      actions:
+        patterns: ['*']

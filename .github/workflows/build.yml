@@ -1,0 +1,65 @@
+# Build and test. Called by ci.yml and push.yml, and by backport.yml with "ref" to build a commit other than the caller's.
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build; empty builds the commit of the calling workflow
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Without a target, clippy would skip everything behind cfg(windows).
+      TARGET: x86_64-pc-windows-msvc
+      # build.rs needs a resource compiler, and the runner has no llvm-rc. Clippy links nothing, so its output is never used.
+      RC_PATH: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target "$TARGET"
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ env.TARGET }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --target "$TARGET" -- --deny warnings
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-pc-windows-msvc
+      # Not --release: tests ignore panic = "abort", so they could not share the dependencies of the release build anyway.
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      # For trying out a change. The name must not start with "dist-", which push.yml would publish as a release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-exe
+          path: target/release/*.exe
+          if-no-files-found: error
+          retention-days: 7

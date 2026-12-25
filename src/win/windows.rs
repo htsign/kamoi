@@ -46,14 +46,8 @@ pub fn outer_rect(hwnd: HWND) -> Option<Rect> {
 /// The rectangle the user sees: without the invisible resize borders that Windows 10 and later put left, right and below.
 pub fn visible_rect(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
-    let hr = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            (&raw mut r).cast::<c_void>(),
-            size_of::<RECT>() as u32,
-        )
-    };
+    let hr =
+        unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&raw mut r).cast::<c_void>(), size_of::<RECT>() as u32) };
     let r = Rect::from(r);
     if hr >= 0 && !r.is_empty() { Some(r) } else { outer_rect(hwnd) }
 }
@@ -69,8 +63,7 @@ fn is_arranged(hwnd: HWND) -> bool {
     static FUNCTION: OnceLock<Option<Function>> = OnceLock::new();
     let function = FUNCTION.get_or_init(|| unsafe {
         let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
-        GetProcAddress(user32, c"IsWindowArranged".as_ptr().cast())
-            .map(|f| transmute::<unsafe extern "system" fn() -> isize, Function>(f))
+        GetProcAddress(user32, c"IsWindowArranged".as_ptr().cast()).map(|f| transmute::<unsafe extern "system" fn() -> isize, Function>(f))
     });
     function.is_some_and(|f| unsafe { f(hwnd) } != 0)
 }
@@ -78,9 +71,7 @@ fn is_arranged(hwnd: HWND) -> bool {
 /// On another virtual desktop, or a suspended Store app: "visible" to the API, but not on the screen.
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
-    let hr = unsafe {
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast::<c_void>(), size_of::<u32>() as u32)
-    };
+    let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast::<c_void>(), size_of::<u32>() as u32) };
     hr >= 0 && cloaked != 0
 }
 
@@ -116,7 +107,8 @@ fn is_ordinary(hwnd: HWND) -> bool {
 
 /// The desktop, the taskbars and the shell's own full-screen layers.
 fn is_shell(class: &str) -> bool {
-    is_desktop(class) || matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow")
+    is_desktop(class)
+        || matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow")
 }
 
 pub fn is_desktop(class: &str) -> bool {
@@ -125,12 +117,7 @@ pub fn is_desktop(class: &str) -> bool {
 
 /// The rectangles of the windows that `moved` may come to rest against, front first.
 pub fn snap_targets(moved: HWND) -> Vec<Rect> {
-    top_level()
-        .into_iter()
-        .filter(|&h| h != moved && is_ordinary(h))
-        .filter_map(visible_rect)
-        .filter(|r| !r.is_empty())
-        .collect()
+    top_level().into_iter().filter(|&h| h != moved && is_ordinary(h)).filter_map(visible_rect).filter(|r| !r.is_empty()).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -143,8 +130,7 @@ pub struct Monitor {
 
 pub fn monitor_info(handle: HMONITOR) -> Option<Monitor> {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    (unsafe { GetMonitorInfoW(handle, &mut info) } != 0)
-        .then(|| Monitor { handle, full: info.rcMonitor.into(), work: info.rcWork.into() })
+    (unsafe { GetMonitorInfoW(handle, &mut info) } != 0).then(|| Monitor { handle, full: info.rcMonitor.into(), work: info.rcWork.into() })
 }
 
 pub fn monitors() -> Vec<Monitor> {

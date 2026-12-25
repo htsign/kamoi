@@ -84,7 +84,11 @@ pub fn settings_window() -> Option<HWND> {
 
 /// Ends the resident process and the settings window, and waits until both are gone.
 pub fn quit() -> Result<(), String> {
-    if close(engine_window) && close(settings_window) { Ok(()) } else { Err("起動中の snapfade を終了できませんでした。".into()) }
+    if close(engine_window) && close(settings_window) {
+        Ok(())
+    } else {
+        Err("起動中の snapfade を終了できませんでした。".into())
+    }
 }
 
 /// Asks a window to close and waits until it and its process are gone. Tells whether they are.
