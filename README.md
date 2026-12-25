@@ -1,4 +1,4 @@
-# snapfade
+# kamoi
 
 Windows 用の常駐ウィンドウ管理アプリ。
 
@@ -6,4 +6,4 @@ Windows 用の常駐ウィンドウ管理アプリ。
 - サイズ変更中に大きさ（px）を表示
 - アクティブでないディスプレイを減光
 
-`build.cmd` を実行すると `dist\snapfade.exe` ができる（Rust 1.95 以降）。
+`build.cmd` を実行すると `dist\kamoi.exe` ができる（Rust 1.95 以降）。

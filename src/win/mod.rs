@@ -87,7 +87,7 @@ pub fn quit() -> Result<(), String> {
     if close(engine_window) && close(settings_window) {
         Ok(())
     } else {
-        Err("起動中の snapfade を終了できませんでした。".into())
+        Err("起動中の kamoi を終了できませんでした。".into())
     }
 }
 

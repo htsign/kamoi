@@ -6,7 +6,7 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG
 use super::{from_wide, wide};
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE: &str = "snapfade";
+const VALUE: &str = "kamoi";
 
 fn command() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

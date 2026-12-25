@@ -32,7 +32,7 @@ fn data(hwnd: HWND, paused: bool) -> NOTIFYICONDATAW {
         hIcon: icon(),
         ..Default::default()
     };
-    let tip = wide(if paused { "snapfade（一時停止中）" } else { "snapfade" });
+    let tip = wide(if paused { "kamoi（一時停止中）" } else { "kamoi" });
     d.szTip[..tip.len()].copy_from_slice(&tip);
     d
 }

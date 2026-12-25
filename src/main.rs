@@ -1,8 +1,8 @@
-//! snapfade: snaps windows when they are dropped, shows their size while they are resized, and dims the displays not in use.
+//! kamoi: snaps windows when they are dropped, shows their size while they are resized, and dims the displays not in use.
 //!
-//! One program in two roles. `snapfade --background` is the resident part (`win::engine`), which draws nothing but the size and
+//! One program in two roles. `kamoi --background` is the resident part (`win::engine`), which draws nothing but the size and
 //! the shade. Started any other way it opens the settings window, and starts the resident part first if it does not run. The
-//! two are separate processes so that the resident one never loads a GUI toolkit or OpenGL. `snapfade --quit` ends both
+//! two are separate processes so that the resident one never loads a GUI toolkit or OpenGL. `kamoi --quit` ends both
 //! (build.cmd replaces the program that way). The remaining arguments belong to `win::admin`.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -49,13 +49,13 @@ fn main() {
         _ => settings_ui::run(),
     };
     if let Err(e) = result {
-        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("snapfade").set_description(e).show();
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("kamoi").set_description(e).show();
     }
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("snapfade runs on Windows only");
+    eprintln!("kamoi runs on Windows only");
     std::process::exit(1);
 }
 

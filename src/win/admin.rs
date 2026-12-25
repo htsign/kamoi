@@ -2,7 +2,7 @@
 //! rights and without a UAC prompt. A service would not do: it lives in session 0, out of reach of the user's windows.
 //!
 //! The task exists exactly while the option is on; there is no second record of it in the settings. It has no trigger: however
-//! snapfade is started (by hand, at sign-in through the `Run` key), a start without administrator rights hands over to the task.
+//! kamoi is started (by hand, at sign-in through the `Run` key), a start without administrator rights hands over to the task.
 //!
 //! Adding and removing the task needs administrator rights. Both are done by this program started once more through UAC
 //! (`--admin-on`, `--admin-off`), which also restarts the resident process, so one prompt is enough.
@@ -31,7 +31,7 @@ use super::wide;
 pub enum State {
     Off,
     On,
-    /// There is a task, but it does not start this copy of snapfade, which was moved or updated since. Holds the path that it
+    /// There is a task, but it does not start this copy of kamoi, which was moved or updated since. Holds the path that it
     /// starts, or nothing if that cannot be read.
     Elsewhere(Option<String>),
 }
@@ -176,7 +176,7 @@ impl Scheduler {
             service.GetFolder(&BSTR::from("\\"))?
         };
         // (all users of the computer share the folder)
-        Ok(Self { root, task_name: BSTR::from(format!("snapfade-{sid}")), sid, _com: com })
+        Ok(Self { root, task_name: BSTR::from(format!("kamoi-{sid}")), sid, _com: com })
     }
 
     fn find(&self) -> Result<Option<Task<'_>>, Error> {
@@ -250,7 +250,7 @@ fn task_xml(exe: &str, argument: &str, sid: &str, highest: bool) -> String {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>snapfade を管理者権限で起動します。snapfade の設定でオフにすると削除されます。</Description>
+    <Description>kamoi を管理者権限で起動します。kamoi の設定でオフにすると削除されます。</Description>
   </RegistrationInfo>
   <Triggers/>
   <Principals>
@@ -383,8 +383,8 @@ mod tests {
 
     #[test]
     fn the_path_is_escaped_in_the_definition() {
-        let xml = task_xml(r"C:\R&D <x>\snapfade.exe", "--task", "S-1-5-21-1", true);
-        assert!(xml.contains(r"<Command>C:\R&amp;D &lt;x&gt;\snapfade.exe</Command>"));
+        let xml = task_xml(r"C:\R&D <x>\kamoi.exe", "--task", "S-1-5-21-1", true);
+        assert!(xml.contains(r"<Command>C:\R&amp;D &lt;x&gt;\kamoi.exe</Command>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
     }
 
