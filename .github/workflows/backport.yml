@@ -211,7 +211,7 @@ jobs:
           fi
           # A rerun finds the pull request it opened before; its title follows the result of this run.
           created=false
-          found=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$GITHUB_REPOSITORY_OWNER:$branch" --raw-field state=open --jq '.[0] // empty | [.number, .title] | @tsv')
+          found=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$GITHUB_REPOSITORY_OWNER:$branch" --raw-field base=develop --raw-field state=open --jq '.[0] // empty | [.number, .title] | @tsv')
           if [[ -z "$found" ]]; then
             pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$branch" --raw-field base=develop --raw-field title="$title" --raw-field body='' --jq .number)
             created=true
