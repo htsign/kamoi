@@ -170,7 +170,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::place;

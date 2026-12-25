@@ -4,8 +4,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Slider,
-    Stroke, StrokeKind, Ui, Vec2, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense,
+    Slider, Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE};
 
@@ -154,7 +154,11 @@ impl App {
 
     fn exclude(&mut self, exe: String) {
         let name = crate::config::file_name(&exe).to_owned();
-        self.note = Some(if self.config.add_exclusion(exe) { format!("{name} を追加しました") } else { format!("{name} はすでに対象外です") });
+        self.note = Some(if self.config.add_exclusion(exe) {
+            format!("{name} を追加しました")
+        } else {
+            format!("{name} はすでに対象外です")
+        });
     }
 }
 
@@ -248,19 +252,25 @@ impl App {
 
     fn snap_section(&mut self, ui: &mut Ui) {
         let snap = &mut self.config.snap;
-        section(ui, "スナップ", "移動したウィンドウを離したとき、画面端や他のウィンドウにそろえます", &mut snap.enabled, Some(|ui: &mut Ui| {
-            row(ui, "スナップする距離", |ui| {
-                ui.add(Slider::new(&mut snap.distance, DISTANCE).suffix(" px"));
-            });
-            row(ui, "押している間は無効にするキー", |ui| {
-                egui::ComboBox::from_id_salt("suspend_key").selected_text(snap.suspend_key.label()).show_ui(ui, |ui| {
-                    for key in SuspendKey::ALL {
-                        ui.selectable_value(&mut snap.suspend_key, key, key.label());
-                    }
+        section(
+            ui,
+            "スナップ",
+            "移動したウィンドウを離したとき、画面端や他のウィンドウにそろえます",
+            &mut snap.enabled,
+            Some(|ui: &mut Ui| {
+                row(ui, "スナップする距離", |ui| {
+                    ui.add(Slider::new(&mut snap.distance, DISTANCE).suffix(" px"));
                 });
-            });
-            row(ui, "サイズ変更した縁もスナップする", |ui| switch(ui, &mut snap.on_resize));
-        }));
+                row(ui, "押している間は無効にするキー", |ui| {
+                    egui::ComboBox::from_id_salt("suspend_key").selected_text(snap.suspend_key.label()).show_ui(ui, |ui| {
+                        for key in SuspendKey::ALL {
+                            ui.selectable_value(&mut snap.suspend_key, key, key.label());
+                        }
+                    });
+                });
+                row(ui, "サイズ変更した縁もスナップする", |ui| switch(ui, &mut snap.on_resize));
+            }),
+        );
     }
 
     fn size_tip_section(&mut self, ui: &mut Ui) {
@@ -270,14 +280,20 @@ impl App {
 
     fn dim_section(&mut self, ui: &mut Ui) {
         let dim = &mut self.config.dim;
-        section(ui, "ディスプレイの減光", "アクティブなウィンドウがないディスプレイを暗くします", &mut dim.enabled, Some(|ui: &mut Ui| {
-            row(ui, "暗さ", |ui| {
-                ui.add(Slider::new(&mut dim.darkness, DARKNESS).suffix(" %"));
-            });
-            row(ui, "フェードにかける時間", |ui| {
-                ui.add(Slider::new(&mut dim.fade_ms, FADE_MS).step_by(10.0).suffix(" ms"));
-            });
-        }));
+        section(
+            ui,
+            "ディスプレイの減光",
+            "アクティブなウィンドウがないディスプレイを暗くします",
+            &mut dim.enabled,
+            Some(|ui: &mut Ui| {
+                row(ui, "暗さ", |ui| {
+                    ui.add(Slider::new(&mut dim.darkness, DARKNESS).suffix(" %"));
+                });
+                row(ui, "フェードにかける時間", |ui| {
+                    ui.add(Slider::new(&mut dim.fade_ms, FADE_MS).step_by(10.0).suffix(" ms"));
+                });
+            }),
+        );
     }
 
     fn exclusion_section(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -351,8 +367,9 @@ impl App {
                     if ui.button("削除").clicked() {
                         removed = Some(i);
                     }
-                    ui.checkbox(&mut entry.name_only, "名前だけで照合")
-                        .on_hover_text("フォルダーを問わず、ファイル名が同じなら対象外にします。\n更新でフォルダー名が変わるアプリ向けです");
+                    ui.checkbox(&mut entry.name_only, "名前だけで照合").on_hover_text(
+                        "フォルダーを問わず、ファイル名が同じなら対象外にします。\n更新でフォルダー名が変わるアプリ向けです",
+                    );
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         // (a small line of text needs less height than a button)
@@ -418,7 +435,9 @@ impl App {
             });
             self.admin_rows(ui);
         });
-        ui.label(RichText::new(format!("snapfade {}　設定: {}", env!("CARGO_PKG_VERSION"), crate::config_path().display())).weak().size(11.0));
+        ui.label(
+            RichText::new(format!("snapfade {}　設定: {}", env!("CARGO_PKG_VERSION"), crate::config_path().display())).weak().size(11.0),
+        );
     }
 }
 
@@ -447,12 +466,10 @@ impl App {
                 admin::State::On if !self.engine_runs => None,
                 admin::State::On if self.engine_is_elevated => Some("管理者権限で動いています".to_owned()),
                 admin::State::On => Some("通常の権限で動いています。一度終了して、起動し直してください".to_owned()),
-                admin::State::Elsewhere(path) => {
-                    Some(match path {
-                        Some(path) => format!("別の場所の snapfade が登録されています: {path}"),
-                        None => "登録されている内容を読めません".to_owned(),
-                    })
-                }
+                admin::State::Elsewhere(path) => Some(match path {
+                    Some(path) => format!("別の場所の snapfade が登録されています: {path}"),
+                    None => "登録されている内容を読めません".to_owned(),
+                }),
             };
             if let Some(note) = note {
                 ui.label(RichText::new(note).weak().size(12.0));
@@ -598,8 +615,9 @@ fn switch(ui: &mut Ui, on: &mut bool) {
 fn set_fonts(ctx: &egui::Context) {
     let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts");
     // (the index picks "Yu Gothic UI" and "Meiryo UI" out of the collections)
-    let Some((bytes, index)) =
-        [("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 1)].into_iter().find_map(|(f, i)| Some((std::fs::read(dir.join(f)).ok()?, i)))
+    let Some((bytes, index)) = [("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 1)]
+        .into_iter()
+        .find_map(|(f, i)| Some((std::fs::read(dir.join(f)).ok()?, i)))
     else {
         return;
     };

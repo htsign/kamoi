@@ -152,7 +152,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match tray::menu(hwnd, paused) {
                     Some(tray::Command::Settings) => open_settings(),
                     Some(tray::Command::Pause) => drop(with_engine(Engine::toggle_pause)),
-                    Some(tray::Command::Quit) => unsafe { let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0); },
+                    Some(tray::Command::Quit) => unsafe {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    },
                     None => {}
                 }
             }

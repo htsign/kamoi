@@ -111,11 +111,7 @@ fn lines(work_areas: &[Rect], windows: &[Rect]) -> Vec<Line> {
 fn visible_parts(span: (i32, i32), x: i32, in_front: &[Rect]) -> Vec<(i32, i32)> {
     let mut parts = vec![span];
     for w in in_front.iter().filter(|w| w.left <= x && x < w.right) {
-        parts = parts
-            .into_iter()
-            .flat_map(|(a, b)| [(a, b.min(w.top)), (a.max(w.bottom), b)])
-            .filter(|(a, b)| a < b)
-            .collect();
+        parts = parts.into_iter().flat_map(|(a, b)| [(a, b.min(w.top)), (a.max(w.bottom), b)]).filter(|(a, b)| a < b).collect();
     }
     parts
 }
