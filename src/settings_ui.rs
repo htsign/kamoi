@@ -188,33 +188,7 @@ impl eframe::App for App {
             .exact_size(TABS_WIDTH)
             .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(8, 12)))
             .show(ui, |ui| self.tab_list(ui, switched));
-        egui::CentralPanel::default().show(ui, |ui| {
-            // (outside the scroll area of the tab, to stay in sight, and no higher than half of the space, to leave the settings
-            // within reach; the side margins are those of the cards below)
-            if !self.engine_runs || self.error.is_some() {
-                let height = ui.available_height() / 2.0;
-                egui::ScrollArea::vertical().id_salt("banners").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-                    Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 0 }).show(ui, |ui| self.banners(ui));
-                });
-            }
-            // (each tab keeps its own scroll position)
-            egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
-                // (room for the scroll bar, which floats over the content)
-                Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 8 }).show(ui, |ui| {
-                    // (the salt of the scroll area does not reach the widgets: without this one, those of two tabs can share
-                    // an id, and with it the focus and the animation of a switch)
-                    ui.push_id(self.tab, |ui| match self.tab {
-                        Tab::General => self.general_section(ui),
-                        Tab::Windows => {
-                            self.snap_section(ui);
-                            self.size_tip_section(ui);
-                            self.exclusion_section(ui, frame);
-                        }
-                        Tab::Dim => self.dim_section(ui),
-                    });
-                });
-            });
-        });
+        egui::CentralPanel::default().show(ui, |ui| self.content(ui, frame));
         self.running_apps_window(&ctx);
         self.save_changes(&ctx);
     }
@@ -294,6 +268,35 @@ impl App {
             {
                 selected.request_focus();
             }
+        });
+    }
+
+    /// The notices and the selected tab, beside the list of tabs.
+    fn content(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        // (outside the scroll area of the tab, to stay in sight, and no higher than half of the space, to leave the settings
+        // within reach; the side margins are those of the cards below)
+        if !self.engine_runs || self.error.is_some() {
+            let height = ui.available_height() / 2.0;
+            egui::ScrollArea::vertical().id_salt("banners").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 0 }).show(ui, |ui| self.banners(ui));
+            });
+        }
+        // (each tab keeps its own scroll position)
+        egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
+            // (room for the scroll bar, which floats over the content)
+            Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 8 }).show(ui, |ui| {
+                // (the salt of the scroll area does not reach the widgets: without this one, those of two tabs can share
+                // an id, and with it the focus and the animation of a switch)
+                ui.push_id(self.tab, |ui| match self.tab {
+                    Tab::General => self.general_section(ui),
+                    Tab::Windows => {
+                        self.snap_section(ui);
+                        self.size_tip_section(ui);
+                        self.exclusion_section(ui, frame);
+                    }
+                    Tab::Dim => self.dim_section(ui),
+                });
+            });
         });
     }
 
