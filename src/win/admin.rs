@@ -9,23 +9,30 @@
 
 use std::marker::PhantomData;
 use std::mem::size_of;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, RPC_E_CHANGED_MODE};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::TaskScheduler::{
     IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TaskScheduler,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT, Interface};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, HWND, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenUser,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-use super::wide;
+use super::{Com, open_process, owner_of, wide};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -90,10 +97,10 @@ impl From<windows::core::Error> for Error {
 
 // ---- This process and its user -------------------------------------------------------------------------------------
 
-fn with_token<R>(f: impl FnOnce(HANDLE) -> Option<R>) -> Option<R> {
+fn with_token<R>(process: HANDLE, f: impl FnOnce(HANDLE) -> Option<R>) -> Option<R> {
     let mut token = std::ptr::null_mut();
     unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return None;
         }
         let r = f(token);
@@ -102,20 +109,86 @@ fn with_token<R>(f: impl FnOnce(HANDLE) -> Option<R>) -> Option<R> {
     }
 }
 
+/// One of the fixed-size facts about a token; `T` is the type that goes with `class`.
+fn token_value<T: Default>(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<T> {
+    let mut value = T::default();
+    let mut len = 0;
+    let ok = unsafe { GetTokenInformation(token, class, (&raw mut value).cast(), size_of::<T>() as u32, &mut len) };
+    (ok != 0).then_some(value)
+}
+
+fn elevation() -> Option<bool> {
+    with_token(unsafe { GetCurrentProcess() }, |token| token_value::<TOKEN_ELEVATION>(token, TokenElevation))
+        .map(|e| e.TokenIsElevated != 0)
+}
+
 /// Whether this process has administrator rights.
 pub fn is_elevated() -> bool {
-    with_token(|token| unsafe {
-        let mut e = TOKEN_ELEVATION::default();
+    elevation().unwrap_or(false)
+}
+
+/// [`is_elevated`] for where it does harm to take a process with the rights for one without: `true` if it cannot be told.
+pub fn may_be_elevated() -> bool {
+    elevation().unwrap_or(true)
+}
+
+/// The privilege to look into the processes of other accounts (`SeDebugPrivilege`), switched on for as long as the value lives. It
+/// stays off if this process does not hold it.
+struct DebugPrivilege {
+    token: OwnedHandle,
+    /// What to put back; nothing if nothing was changed.
+    before: TOKEN_PRIVILEGES,
+}
+
+impl DebugPrivilege {
+    fn enable() -> Option<Self> {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut wanted = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Attributes: SE_PRIVILEGE_ENABLED, ..Default::default() }],
+        };
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut wanted.Privileges[0].Luid) } == 0 {
+            return None;
+        }
+        let mut before = TOKEN_PRIVILEGES::default();
         let mut len = 0;
-        let ok = GetTokenInformation(token, TokenElevation, (&raw mut e).cast(), size_of::<TOKEN_ELEVATION>() as u32, &mut len);
-        (ok != 0).then_some(e.TokenIsElevated != 0)
-    })
-    .unwrap_or(false)
+        let size = size_of::<TOKEN_PRIVILEGES>() as u32;
+        let ok = unsafe { AdjustTokenPrivileges(token.as_raw_handle(), 0, &wanted, size, &mut before, &mut len) };
+        (ok != 0).then_some(Self { token, before })
+    }
+}
+
+impl Drop for DebugPrivilege {
+    fn drop(&mut self) {
+        unsafe { AdjustTokenPrivileges(self.token.as_raw_handle(), 0, &self.before, 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    }
+}
+
+/// Whether the process of a window runs with the full one of the two sets of rights that UAC gives an administrator; `None` if that
+/// cannot be told. With UAC off, and for the built-in Administrator, there is no pair of sets, and this is `false`.
+pub fn has_full_token(hwnd: HWND) -> Option<bool> {
+    let (_, id) = owner_of(hwnd)?;
+    let kind = || {
+        let process = open_process(id, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        with_token(process.as_raw_handle(), |token| token_value::<TOKEN_ELEVATION_TYPE>(token, TokenElevationType))
+    };
+    // (the privilege is switched on only if needed, for a window of another account: a standard user can elevate kamoi with the
+    // password of an administrator)
+    kind()
+        .or_else(|| {
+            let _privilege = DebugPrivilege::enable();
+            kind()
+        })
+        .map(|kind| kind == TokenElevationTypeFull)
 }
 
 /// The user's SID as text.
 fn user_sid() -> Option<String> {
-    with_token(|token| unsafe {
+    with_token(unsafe { GetCurrentProcess() }, |token| unsafe {
         let mut len = 0;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
         // (u64: the structure at its start holds a pointer)
@@ -146,23 +219,6 @@ struct Scheduler {
     task_name: BSTR,
     sid: String,
     _com: Com,
-}
-
-struct Com(bool);
-
-impl Com {
-    fn new() -> Self {
-        // (RPC_E_CHANGED_MODE: the thread has COM already in the other flavour, which serves as well but is not ours to end)
-        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) } != RPC_E_CHANGED_MODE)
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
 }
 
 impl Scheduler {

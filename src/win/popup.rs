@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -18,6 +19,14 @@ use crate::standard_menu::{self, Commands, Entry};
 
 /// The class of the window that owns an open menu, by which `--quit` finds it.
 pub const CLASS: &str = "kamoi.menu";
+
+static CLOSE_ENDS_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// From here on, asking the menu's window to close ends this process. For once what was chosen has been carried out: `--quit` would
+/// otherwise wait in vain while a message of failure is up.
+pub fn end_process_on_close() {
+    CLOSE_ENDS_PROCESS.store(true, Ordering::Relaxed);
+}
 
 /// What the window needs while the menu is open.
 struct Session {
@@ -57,7 +66,7 @@ impl Renderer for StandardMenu {
 
             let choice = SESSION.take().and_then(|session| session.commands.choice(chosen));
             DestroyMenu(popup);
-            DestroyWindow(hwnd);
+            // (the window is left to the end of the process: `--quit` waits for it, also while the choice is carried out)
             Ok(choice)
         }
     }
@@ -102,10 +111,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 session.open(wparam as HMENU);
             }
         }),
-        // (the window stays until the menu has returned)
-        WM_CLOSE => unsafe {
-            EndMenu();
-        },
+        // (the window stays until the process ends)
+        WM_CLOSE => {
+            if CLOSE_ENDS_PROCESS.load(Ordering::Relaxed) {
+                std::process::exit(0);
+            }
+            unsafe { EndMenu() };
+        }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     0

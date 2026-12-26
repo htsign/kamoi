@@ -11,9 +11,15 @@ mod size_tip;
 mod tray;
 pub mod windows;
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::time::{Duration, Instant};
+
+use ::windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use ::windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, FindWindowW, GetCursorPos, GetWindowTextW, MSGFLT_ALLOW, PostMessageW, WM_CLOSE,
+    ChangeWindowMessageFilterEx, FindWindowW, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, MSGFLT_ALLOW, PostMessageW, WM_CLOSE,
 };
 
 use crate::geometry::Rect;
@@ -31,6 +37,24 @@ fn from_wide(buf: &[u16]) -> String {
 impl From<RECT> for Rect {
     fn from(r: RECT) -> Self {
         Rect::new(r.left, r.top, r.right, r.bottom)
+    }
+}
+
+/// COM on this thread, for as long as the value lives.
+struct Com(bool);
+
+impl Com {
+    fn new() -> Self {
+        // (RPC_E_CHANGED_MODE: the thread has COM already in the other flavour, which serves as well but is not ours to end)
+        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) } != RPC_E_CHANGED_MODE)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -99,16 +123,52 @@ pub fn quit() -> Result<(), String> {
     }
 }
 
-/// Asks a window to close and waits until it and its process are gone. Tells whether they are.
+/// Asks the windows that `find` gives to close and waits until they and their processes are gone. Tells whether they are.
 fn close(find: fn() -> Option<HWND>) -> bool {
-    for _ in 0..50 {
-        let Some(hwnd) = find() else {
-            // (the window goes a moment before its process does)
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            return true;
-        };
-        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Some(hwnd) = find() {
+        // (both taken before the window goes, which is a moment before its process does)
+        let owner = owner_of(hwnd);
+        let same_window = || owner.is_some() && owner_of(hwnd) == owner;
+        let process = owner.and_then(|(_, id)| open_process(id, PROCESS_SYNCHRONIZE));
+        loop {
+            // (the handle of a window that is gone may be another window's by now)
+            if same_window() {
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            }
+            // (the process tells for certain that it is gone, which the window does not)
+            let gone = match &process {
+                Some(process) => unsafe { WaitForSingleObject(process.as_raw_handle(), 100) == WAIT_OBJECT_0 },
+                None => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    !same_window()
+                }
+            };
+            if gone {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+        if process.is_none() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
-    false
+    true
+}
+
+/// The thread and the process that a window belongs to; `None` if there is no such window.
+fn owner_of(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+    (thread != 0).then_some((thread, process))
+}
+
+/// A handle to the process with the ID, with the access asked for.
+fn open_process(id: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<OwnedHandle> {
+    unsafe {
+        let process = OpenProcess(access, 0, id);
+        (!process.is_null()).then(|| OwnedHandle::from_raw_handle(process))
+    }
 }

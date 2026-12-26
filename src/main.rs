@@ -12,6 +12,7 @@
 
 mod config;
 mod geometry;
+mod launch;
 mod menu;
 #[cfg(windows)]
 mod settings_ui;
@@ -73,6 +74,8 @@ fn main() {
         _ => settings_ui::run(),
     };
     if let Err(e) = result {
+        // (`--quit` has to end the menu's process also while this message is up)
+        win::popup::end_process_on_close();
         rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("kamoi").set_description(e).show();
     }
 }

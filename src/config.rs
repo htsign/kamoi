@@ -111,9 +111,8 @@ impl Exclusion {
         file_name(self.pattern())
     }
 
-    /// The path without what comes along when it is pasted: spaces, and the quotes of Explorer's "Copy as path".
     fn pattern(&self) -> &str {
-        self.path.trim().trim_matches('"')
+        unquoted(&self.path)
     }
 
     pub fn matches(&self, exe: &str) -> bool {
@@ -124,6 +123,11 @@ impl Exclusion {
             wildcard_match(pattern, exe)
         }
     }
+}
+
+/// A path without what comes along when it is pasted: spaces, and the quotes of Explorer's "Copy as path".
+pub fn unquoted(path: &str) -> &str {
+    path.trim().trim_matches('"')
 }
 
 /// The menu opened by a double click on an empty place of the desktop.
