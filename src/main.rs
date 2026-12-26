@@ -1,9 +1,10 @@
 //! kamoi: snaps windows when they are dropped, shows their size while they are resized, and dims the displays not in use.
 //!
-//! One program in two roles. `kamoi --background` is the resident part (`win::engine`), which draws nothing but the size and
-//! the shade. Started any other way it opens the settings window, and starts the resident part first if it does not run. The
-//! two are separate processes so that the resident one never loads a GUI toolkit or OpenGL. `kamoi --quit` ends both
-//! (build.cmd replaces the program that way). The remaining arguments belong to `win::admin`.
+//! One program in three roles. `kamoi --background` is the resident part (`win::engine`), which draws nothing but the size and
+//! the shade. `kamoi --menu <x> <y>` shows the desktop menu at that point of the screen and ends when it closes. Started any
+//! other way it opens the settings window, and starts the resident part first if it does not run. Each is a process of its own,
+//! so that the resident one never loads a GUI toolkit or OpenGL. `kamoi --quit` ends all of them (build.cmd replaces the program
+//! that way). The remaining arguments belong to `win::admin`.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 // On other systems only the parts without Windows in them are compiled, for their tests.
@@ -11,8 +12,10 @@
 
 mod config;
 mod geometry;
+mod menu;
 #[cfg(windows)]
 mod settings_ui;
+mod standard_menu;
 mod tab;
 #[cfg(windows)]
 mod win;
@@ -31,11 +34,30 @@ const TASK_ARG: &str = "--task";
 const ADMIN_ON_ARG: &str = "--admin-on";
 #[cfg(windows)]
 const ADMIN_OFF_ARG: &str = "--admin-off";
+#[cfg(windows)]
+const MENU_ARG: &str = "--menu";
 
 #[cfg(windows)]
 fn config_path() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     config::path_for(exe.parent().unwrap_or(std::path::Path::new(".")))
+}
+
+/// Shows the desktop menu at `at` and carries out what is chosen.
+#[cfg(windows)]
+fn show_menu(at: menu::Point) -> Result<(), String> {
+    use menu::Renderer;
+    // (the menu only says that the file cannot be read: a dialog here would come up at every double click)
+    let content = match config::Config::load(&config_path()) {
+        Ok(config) => menu::Menu::new(config.desktop_menu.items.as_deref().unwrap_or_default()),
+        Err(_) => menu::Menu::unreadable(),
+    };
+    let content = std::rc::Rc::new(std::cell::RefCell::new(content));
+    let Some(choice) = win::popup::StandardMenu.show(content.clone(), at)? else { return Ok(()) };
+    match content.borrow().source(choice.item) {
+        Some(item) => win::actions::perform(item, choice.action),
+        None => Ok(()),
+    }
 }
 
 #[cfg(windows)]
@@ -47,6 +69,7 @@ fn main() {
         Some(BACKGROUND_ARG | TASK_ARG) => win::engine::run(),
         Some(arg @ (ADMIN_ON_ARG | ADMIN_OFF_ARG)) => win::admin::main(arg == ADMIN_ON_ARG, args.get(1).map_or("", String::as_str)),
         Some(QUIT_ARG) => win::quit(),
+        Some(MENU_ARG) => menu::position(&args[1..]).map_or(Ok(()), show_menu),
         _ => settings_ui::run(),
     };
     if let Err(e) = result {

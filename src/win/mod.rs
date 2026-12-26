@@ -1,10 +1,12 @@
 //! Everything that talks to Windows.
 
+pub mod actions;
 pub mod admin;
 pub mod autostart;
 mod dim;
 pub mod engine;
 pub mod picker;
+pub mod popup;
 mod size_tip;
 mod tray;
 pub mod windows;
@@ -82,9 +84,15 @@ pub fn settings_window() -> Option<HWND> {
     (!hwnd.is_null()).then_some(hwnd)
 }
 
-/// Ends the resident process and the settings window, and waits until both are gone.
+/// An open desktop menu, which has a process of its own.
+fn menu_window() -> Option<HWND> {
+    let hwnd = unsafe { FindWindowW(wide(popup::CLASS).as_ptr(), std::ptr::null()) };
+    (!hwnd.is_null()).then_some(hwnd)
+}
+
+/// Ends the resident process, open desktop menus and the settings window, and waits until all are gone.
 pub fn quit() -> Result<(), String> {
-    if close(engine_window) && close(settings_window) {
+    if close(engine_window) && close(menu_window) && close(settings_window) {
         Ok(())
     } else {
         Err("起動中の kamoi を終了できませんでした。".into())
