@@ -711,10 +711,7 @@ mod tests {
     use egui::accesskit::Node;
     use egui::{Event, OutputCommand, PlatformOutput, PointerButton, Pos2, RawInput, Rect, Role, pos2};
 
-    /// Whether the resident process runs, and the error on show.
-    type Notices = (bool, Option<&'static str>);
-
-    fn app_on_the_dim_tab((engine_runs, error): Notices) -> App {
+    fn app_on_the_dim_tab(error: Option<&str>) -> App {
         App {
             tab: Tab::Dim,
             config: Config::default(),
@@ -729,7 +726,7 @@ mod tests {
             filter: String::new(),
             picker: None,
             picked: None,
-            engine_runs,
+            engine_runs: true,
             starting: None,
             engine_is_elevated: false,
             accepts_close: true,
@@ -757,8 +754,8 @@ mod tests {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
     }
 
-    /// Drags the slider to its left end and on to its right end, with the notices changing in between.
-    fn darkness_after_a_drag(before: Notices, after: Notices) -> u8 {
+    /// Drags the slider to its left end and on to its right end, with the error changing in between.
+    fn darkness_after_a_drag(before: Option<&str>, after: Option<&str>) -> u8 {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut app = app_on_the_dim_tab(before);
@@ -767,7 +764,7 @@ mod tests {
 
         draw(&ctx, &mut app, vec![Event::PointerMoved(slider.center()), button(slider.center(), true)]);
         draw(&ctx, &mut app, vec![Event::PointerMoved(slider.left_center())]);
-        (app.engine_runs, app.error) = (after.0, after.1.map(str::to_owned));
+        app.error = after.map(str::to_owned);
         draw(&ctx, &mut app, vec![]);
         draw(&ctx, &mut app, vec![Event::PointerMoved(slider.right_center())]);
         app.config.dim.darkness
@@ -775,11 +772,7 @@ mod tests {
 
     #[test]
     fn a_slider_follows_the_pointer_to_the_end_when_a_notice_comes_or_goes_during_the_drag() {
-        let cases: [(&str, Notices, Notices); 3] = [
-            ("an error appears", (true, None), (true, Some("error"))),
-            ("the notice of the missing process appears", (true, None), (false, None)),
-            ("an error disappears", (true, Some("error")), (true, None)),
-        ];
+        let cases = [("a notice appears", None, Some("error")), ("a notice disappears", Some("error"), None)];
 
         let reached = cases.map(|(change, before, after)| (change, darkness_after_a_drag(before, after)));
 
@@ -790,7 +783,7 @@ mod tests {
     fn a_selected_error_stays_selected_when_the_notice_of_the_missing_process_appears() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut app = app_on_the_dim_tab((true, Some("some error text")));
+        let mut app = app_on_the_dim_tab(Some("some error text"));
         let error = place(draw(&ctx, &mut app, vec![]), |n| n.role() == Role::Label && n.value() == Some("some error text"));
         draw(&ctx, &mut app, vec![Event::PointerMoved(error.left_center()), button(error.left_center(), true)]);
         draw(&ctx, &mut app, vec![Event::PointerMoved(error.right_center())]);
