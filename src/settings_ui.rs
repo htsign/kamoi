@@ -4,18 +4,20 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense,
-    Slider, Stroke, StrokeKind, Ui, Vec2, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers,
+    RichText, Sense, Slider, Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE};
 
 use crate::config::{Config, DARKNESS, DISTANCE, FADE_MS, SuspendKey};
+use crate::tab::Tab;
 use crate::win::picker::Picker;
 use crate::win::{self, admin, autostart, windows};
 
 pub const TITLE: &str = "kamoi 設定";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x7D, 0xE1);
+const TABS_WIDTH: f32 = 156.0;
 
 /// How long a change waits for further ones, so that dragging a slider shows its effect without writing at every step.
 const SAVE_AFTER: Duration = Duration::from_millis(120);
@@ -33,8 +35,8 @@ pub fn run() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_icon(icon)
-            .with_inner_size([520.0, 800.0])
-            .with_min_inner_size([440.0, 360.0]),
+            .with_inner_size([720.0, 600.0])
+            .with_min_inner_size([640.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native("kamoi", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, starting))))).map_err(|e| e.to_string())
@@ -64,6 +66,7 @@ impl Starting {
 }
 
 struct App {
+    tab: Tab,
     config: Config,
     saved: Config,
     changed_at: Option<Instant>,
@@ -107,6 +110,7 @@ impl App {
         };
         let (admin, admin_error) = admin_state();
         Self {
+            tab: Tab::General,
             saved: config.clone(),
             config,
             changed_at: None,
@@ -178,16 +182,36 @@ impl eframe::App for App {
         self.finish_admin_change();
         ctx.request_repaint_after(Duration::from_secs(1));
 
+        let switched = self.switch_tab(&ctx);
+        egui::Panel::left("tabs")
+            .resizable(false)
+            .exact_size(TABS_WIDTH)
+            .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(8, 12)))
+            .show(ui, |ui| self.tab_list(ui, switched));
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // (outside the scroll area of the tab, to stay in sight, and no higher than half of the space, to leave the settings
+            // within reach; the side margins are those of the cards below)
+            if !self.engine_runs || self.error.is_some() {
+                let height = ui.available_height() / 2.0;
+                egui::ScrollArea::vertical().id_salt("banners").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                    Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 0 }).show(ui, |ui| self.banners(ui));
+                });
+            }
+            // (each tab keeps its own scroll position)
+            egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
                 // (room for the scroll bar, which floats over the content)
                 Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 8 }).show(ui, |ui| {
-                    self.banners(ui);
-                    self.snap_section(ui);
-                    self.size_tip_section(ui);
-                    self.dim_section(ui);
-                    self.exclusion_section(ui, frame);
-                    self.general_section(ui);
+                    // (the salt of the scroll area does not reach the widgets: without this one, those of two tabs can share
+                    // an id, and with it the focus and the animation of a switch)
+                    ui.push_id(self.tab, |ui| match self.tab {
+                        Tab::General => self.general_section(ui),
+                        Tab::Windows => {
+                            self.snap_section(ui);
+                            self.size_tip_section(ui);
+                            self.exclusion_section(ui, frame);
+                        }
+                        Tab::Dim => self.dim_section(ui),
+                    });
                 });
             });
         });
@@ -225,6 +249,52 @@ impl App {
         }
         // (while it is being restarted with other rights it is missing for a moment)
         self.engine_runs = elevated.is_some() || coming || self.admin_change.is_some();
+    }
+
+    /// Ctrl+Tab goes to the tab below and Ctrl+Shift+Tab to the one above. Called before any widget, so that the keys work
+    /// whatever has the focus. Tells whether the tab changed.
+    fn switch_tab(&mut self, ctx: &egui::Context) -> bool {
+        // (the crosshair is tracked and dropped by the code that draws it, and the list of applications adds to its tab)
+        if self.picker.is_some() || self.running.is_some() {
+            return false;
+        }
+        // (the pattern without Shift matches with it too, so the one with it comes first)
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
+            self.tab = self.tab.previous();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab)) {
+            self.tab = self.tab.next();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// `switched` tells that a key has just changed the tab; the focus, if a button of the list has it, goes along.
+    fn tab_list(&mut self, ui: &mut Ui, switched: bool) {
+        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let mut focused = false;
+            let mut selected = None;
+            for tab in Tab::ALL {
+                let button = egui::Button::selectable(self.tab == tab, tab.label()).corner_radius(6).min_size(vec2(0.0, 32.0));
+                let response = ui.add(button);
+                // (not while the crosshair is dragged, for the reason in `switch_tab`)
+                if response.clicked() && self.picker.is_none() {
+                    self.tab = tab;
+                }
+                focused |= response.has_focus();
+                if self.tab == tab {
+                    selected = Some(response);
+                }
+            }
+            // (left behind, the focus would show a second tab as selected, and Space would go back to it)
+            if switched
+                && focused
+                && let Some(selected) = selected
+            {
+                selected.request_focus();
+            }
+        });
     }
 
     fn banners(&mut self, ui: &mut Ui) {
