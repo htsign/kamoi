@@ -17,6 +17,7 @@ pub struct Config {
     pub size_tip: SizeTip,
     pub dim: Dim,
     pub exclude: Vec<Exclusion>,
+    pub desktop_menu: DesktopMenu,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,6 +126,66 @@ impl Exclusion {
     }
 }
 
+/// The menu opened by a double click on an empty place of the desktop.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopMenu {
+    pub enabled: bool,
+    /// `None` while there has never been a list. An empty one is the user's doing and stays empty.
+    pub items: Option<Vec<MenuItem>>,
+}
+
+impl DesktopMenu {
+    /// Turns the menu on, with the default items if there has never been a list.
+    pub fn enable(&mut self) {
+        self.enabled = true;
+        self.items.get_or_insert_with(default_menu_items);
+    }
+}
+
+/// An entry of the desktop menu, told apart in the file by its `type`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum MenuItem {
+    Folder {
+        name: String,
+        /// A path, a `shell:` name or `::{CLSID}`.
+        path: String,
+    },
+    Submenu {
+        name: String,
+        #[serde(default)]
+        items: Vec<MenuItem>,
+    },
+    Command {
+        name: String,
+        /// The file to run.
+        program: String,
+        /// All of them in one line, as they follow the program on a command line.
+        #[serde(default)]
+        args: String,
+        /// Empty when none is set.
+        #[serde(default)]
+        working_dir: String,
+    },
+    Separator,
+    /// Opens the settings window.
+    Settings {
+        name: String,
+    },
+}
+
+fn default_menu_items() -> Vec<MenuItem> {
+    let folder = |name: &str, path: &str| MenuItem::Folder { name: name.into(), path: path.into() };
+    vec![
+        folder("クイックアクセス", "::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
+        folder("PC", "::{20d04fe0-3aea-1069-a2d8-08002b30309d}"),
+        folder("ドキュメント", "::{450d8fba-ad25-11d0-98a8-0800361b1103}"),
+        MenuItem::Separator,
+        MenuItem::Settings { name: "設定".into() },
+    ]
+}
+
 /// Whether `text` fits a pattern with `*` (any characters, or none) and `?` (exactly one). As in Windows' file names, case does not
 /// count and neither does the kind of slash. Neither wildcard can be part of a file name, so there is nothing to escape.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -177,11 +238,14 @@ impl Config {
         true
     }
 
-    /// Brings numbers written by hand back into range.
-    fn clamped(mut self) -> Self {
+    /// Makes good what was written by hand: numbers out of range, and a menu turned on without a list.
+    fn repaired(mut self) -> Self {
         self.snap.distance = self.snap.distance.clamp(*DISTANCE.start(), *DISTANCE.end());
         self.dim.darkness = self.dim.darkness.clamp(*DARKNESS.start(), *DARKNESS.end());
         self.dim.fade_ms = self.dim.fade_ms.clamp(*FADE_MS.start(), *FADE_MS.end());
+        if self.desktop_menu.enabled {
+            self.desktop_menu.enable();
+        }
         self
     }
 
@@ -189,7 +253,7 @@ impl Config {
     /// unseen.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str::<Self>(&text).map(Self::clamped).map_err(|e| format!("{}: {e}", path.display())),
+            Ok(text) => toml::from_str::<Self>(&text).map(Self::repaired).map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
@@ -232,8 +296,32 @@ mod tests {
         c.snap.suspend_key = SuspendKey::Alt;
         c.dim.darkness = 70;
         c.add_exclusion(r"C:\Games\ゲーム.exe".into());
-        c.save(&path).unwrap();
-        assert_eq!(Config::load(&path).unwrap(), c);
+        let every_kind = vec![
+            MenuItem::Submenu {
+                name: "作業".into(),
+                items: vec![
+                    MenuItem::Submenu { name: "空".into(), items: vec![] },
+                    MenuItem::Command {
+                        name: "編集".into(),
+                        program: r"C:\Tools\edit.exe".into(),
+                        args: r#"--open "C:\a b.txt""#.into(),
+                        working_dir: r"C:\Work".into(),
+                    },
+                ],
+            },
+            MenuItem::Folder { name: "R&D".into(), path: "shell:Downloads".into() },
+            MenuItem::Separator,
+            MenuItem::Settings { name: "設定".into() },
+        ];
+        for (case, desktop_menu) in [
+            ("never listed", DesktopMenu { enabled: false, items: None }),
+            ("emptied", DesktopMenu { enabled: true, items: Some(vec![]) }),
+            ("every kind", DesktopMenu { enabled: true, items: Some(every_kind) }),
+        ] {
+            c.desktop_menu = desktop_menu;
+            c.save(&path).unwrap();
+            assert_eq!(Config::load(&path).unwrap(), c, "{case}");
+        }
     }
 
     #[test]
@@ -243,6 +331,7 @@ mod tests {
         std::fs::write(&path, "[snap]\ndistance = 30\n").unwrap();
         let c = Config::load(&path).unwrap();
         assert_eq!((c.snap.distance, c.snap.enabled, c.dim), (30, true, Dim::default()));
+        assert_eq!(c.desktop_menu, DesktopMenu { enabled: false, items: None });
         std::fs::write(&path, "[snap\n").unwrap();
         assert!(Config::load(&path).is_err());
     }
@@ -253,6 +342,79 @@ mod tests {
         std::fs::write(&path, "[snap]\ndistance = -5\n[dim]\ndarkness = 100\nfade_ms = 99999\n").unwrap();
         let c = Config::load(&path).unwrap();
         assert_eq!((c.snap.distance, c.dim.darkness, c.dim.fade_ms), (1, 95, 1000));
+    }
+
+    #[test]
+    fn a_menu_turned_on_for_the_first_time_gets_the_default_items() {
+        let mut menu = DesktopMenu { enabled: false, items: None };
+
+        menu.enable();
+
+        let folder = |name: &str, path: &str| MenuItem::Folder { name: name.into(), path: path.into() };
+        let items = vec![
+            folder("クイックアクセス", "::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
+            folder("PC", "::{20d04fe0-3aea-1069-a2d8-08002b30309d}"),
+            folder("ドキュメント", "::{450d8fba-ad25-11d0-98a8-0800361b1103}"),
+            MenuItem::Separator,
+            MenuItem::Settings { name: "設定".into() },
+        ];
+        assert_eq!(menu, DesktopMenu { enabled: true, items: Some(items) });
+    }
+
+    #[test]
+    fn a_menu_the_user_has_emptied_stays_empty_when_turned_on() {
+        let mut menu = DesktopMenu { enabled: false, items: Some(vec![]) };
+
+        menu.enable();
+
+        assert_eq!(menu, DesktopMenu { enabled: true, items: Some(vec![]) });
+    }
+
+    #[test]
+    fn a_menu_turned_on_by_hand_without_a_list_gets_the_default_items() {
+        let path = temp_dir("menu-by-hand").join(FILE_NAME);
+        std::fs::write(&path, "[desktop_menu]\nenabled = true\n").unwrap();
+        let mut turned_on = DesktopMenu::default();
+        turned_on.enable();
+
+        let c = Config::load(&path).unwrap();
+
+        assert_eq!(c.desktop_menu, turned_on);
+    }
+
+    #[test]
+    fn menu_items_written_by_hand_are_read_by_type_and_may_leave_out_what_is_optional() {
+        let path = temp_dir("menu-items").join(FILE_NAME);
+        let text = r#"
+            [desktop_menu]
+            items = [
+                { type = "folder", name = "f", path = 'C:\f' },
+                { type = "submenu", name = "s", items = [{ type = "separator" }] },
+                { type = "submenu", name = "s2" },
+                { type = "command", name = "c", program = "c.exe", args = "-a -b", working_dir = 'C:\w' },
+                { type = "command", name = "c2", program = "c2.exe" },
+                { type = "settings", name = "k" },
+            ]
+        "#;
+        std::fs::write(&path, text).unwrap();
+
+        let c = Config::load(&path).unwrap();
+
+        let command = |name: &str, program: &str, args: &str, working_dir: &str| MenuItem::Command {
+            name: name.into(),
+            program: program.into(),
+            args: args.into(),
+            working_dir: working_dir.into(),
+        };
+        let items = vec![
+            MenuItem::Folder { name: "f".into(), path: r"C:\f".into() },
+            MenuItem::Submenu { name: "s".into(), items: vec![MenuItem::Separator] },
+            MenuItem::Submenu { name: "s2".into(), items: vec![] },
+            command("c", "c.exe", "-a -b", r"C:\w"),
+            command("c2", "c2.exe", "", ""),
+            MenuItem::Settings { name: "k".into() },
+        ];
+        assert_eq!(c.desktop_menu.items, Some(items));
     }
 
     #[test]
