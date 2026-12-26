@@ -285,9 +285,10 @@ impl App {
         egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
             // (room for the scroll bar, which floats over the content)
             Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 8 }).show(ui, |ui| {
-                // (the salt of the scroll area does not reach the widgets: without this one, those of two tabs can share
-                // an id, and with it the focus and the animation of a switch)
-                ui.push_id(self.tab, |ui| match self.tab {
+                // (a fixed id, not one derived from the parent, not even by `push_id`: such an id changes with the number of
+                // widgets above, and a notice coming or going would end a drag; one per tab, lest the widgets of two tabs
+                // share an id, and with it the focus and the animation of a switch)
+                ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique(("tab", self.tab))), |ui| match self.tab {
                     Tab::General => self.general_section(ui),
                     Tab::Windows => {
                         self.snap_section(ui);
@@ -317,8 +318,11 @@ impl App {
             });
         }
         if let Some(e) = &self.error {
-            banner(ui, |ui| {
-                ui.label(e);
+            // (a fixed id, so that a selection in the error stays on its text when the notice above appears)
+            ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("error")), |ui| {
+                banner(ui, |ui| {
+                    ui.label(e);
+                });
             });
         }
     }
@@ -699,4 +703,103 @@ fn set_fonts(ctx: &egui::Context) {
     fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "japanese".into());
     fonts.families.entry(FontFamily::Monospace).or_default().push("japanese".into());
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::Node;
+    use egui::{Event, OutputCommand, PlatformOutput, PointerButton, Pos2, RawInput, Rect, Role, pos2};
+
+    /// Whether the resident process runs, and the error on show.
+    type Notices = (bool, Option<&'static str>);
+
+    fn app_on_the_dim_tab((engine_runs, error): Notices) -> App {
+        App {
+            tab: Tab::Dim,
+            config: Config::default(),
+            saved: Config::default(),
+            changed_at: None,
+            autostart: false,
+            admin: admin::State::Off,
+            admin_change: None,
+            error: error.map(str::to_owned),
+            note: None,
+            running: None,
+            filter: String::new(),
+            picker: None,
+            picked: None,
+            engine_runs,
+            starting: None,
+            engine_is_elevated: false,
+            accepts_close: true,
+            engine_checked: Instant::now(),
+        }
+    }
+
+    /// Draws one frame.
+    fn draw(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> PlatformOutput {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| app.content(ui, &mut frame));
+        // (egui panics when it is dropped with textures nobody has taken)
+        output.textures_delta.clear();
+        output.platform_output
+    }
+
+    /// Where the widget is that `is_it` picks.
+    fn place(output: PlatformOutput, is_it: impl Fn(&Node) -> bool) -> Rect {
+        let nodes = output.accesskit_update.unwrap().nodes;
+        let bounds = nodes.iter().find(|(_, n)| is_it(n)).unwrap().1.bounds().unwrap();
+        Rect::from_min_max(pos2(bounds.x0 as f32, bounds.y0 as f32), pos2(bounds.x1 as f32, bounds.y1 as f32))
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// Drags the slider to its left end and on to its right end, with the notices changing in between.
+    fn darkness_after_a_drag(before: Notices, after: Notices) -> u8 {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app_on_the_dim_tab(before);
+        let is_darkness = |n: &Node| n.role() == Role::Slider && n.max_numeric_value() == Some((*DARKNESS.end()).into());
+        let slider = place(draw(&ctx, &mut app, vec![]), is_darkness);
+
+        draw(&ctx, &mut app, vec![Event::PointerMoved(slider.center()), button(slider.center(), true)]);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(slider.left_center())]);
+        (app.engine_runs, app.error) = (after.0, after.1.map(str::to_owned));
+        draw(&ctx, &mut app, vec![]);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(slider.right_center())]);
+        app.config.dim.darkness
+    }
+
+    #[test]
+    fn a_slider_follows_the_pointer_to_the_end_when_a_notice_comes_or_goes_during_the_drag() {
+        let cases: [(&str, Notices, Notices); 3] = [
+            ("an error appears", (true, None), (true, Some("error"))),
+            ("the notice of the missing process appears", (true, None), (false, None)),
+            ("an error disappears", (true, Some("error")), (true, None)),
+        ];
+
+        let reached = cases.map(|(change, before, after)| (change, darkness_after_a_drag(before, after)));
+
+        assert_eq!(reached, cases.map(|(change, ..)| (change, *DARKNESS.end())));
+    }
+
+    #[test]
+    fn a_selected_error_stays_selected_when_the_notice_of_the_missing_process_appears() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app_on_the_dim_tab((true, Some("some error text")));
+        let error = place(draw(&ctx, &mut app, vec![]), |n| n.role() == Role::Label && n.value() == Some("some error text"));
+        draw(&ctx, &mut app, vec![Event::PointerMoved(error.left_center()), button(error.left_center(), true)]);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(error.right_center())]);
+        draw(&ctx, &mut app, vec![button(error.right_center(), false)]);
+
+        app.engine_runs = false;
+        draw(&ctx, &mut app, vec![]);
+        let copied = draw(&ctx, &mut app, vec![Event::Copy]).commands;
+
+        assert_eq!(copied, [OutputCommand::CopyText("some error text".into())]);
+    }
 }
