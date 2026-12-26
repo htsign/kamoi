@@ -13,6 +13,7 @@ mod config;
 mod geometry;
 #[cfg(windows)]
 mod settings_ui;
+mod tab;
 #[cfg(windows)]
 mod win;
 
