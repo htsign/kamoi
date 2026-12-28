@@ -1,14 +1,14 @@
 //! The desktop menu drawn with the Windows standard menu.
 
 use std::cell::RefCell;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, EndMenu, GetSystemMetrics, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
@@ -95,10 +95,7 @@ struct Turn(Option<OwnedHandle>);
 
 impl Turn {
     fn take() -> Self {
-        let mutex = unsafe {
-            let mutex = CreateMutexW(std::ptr::null(), 0, wide(r"Local\kamoi.menu").as_ptr());
-            (!mutex.is_null()).then(|| OwnedHandle::from_raw_handle(mutex))
-        };
+        let mutex = super::named_mutex(r"Local\kamoi.menu");
         if let Some(mutex) = &mutex {
             unsafe { WaitForSingleObject(mutex.as_raw_handle(), TURN_MS) };
         }

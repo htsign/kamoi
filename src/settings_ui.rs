@@ -1,4 +1,5 @@
-//! The settings window. Every change is saved and takes effect at once; there is no "Apply".
+//! The settings window. Every change is saved and takes effect at once, except those to the items of the desktop menu, which wait
+//! for "Apply".
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -9,7 +10,8 @@ use eframe::egui::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE};
 
-use crate::config::{Config, DARKNESS, DISTANCE, FADE_MS, SuspendKey};
+use crate::config::{Config, DARKNESS, DISTANCE, FADE_MS, MenuItem, SuspendKey};
+use crate::menu_edit::{self, Direction, Draft};
 use crate::tab::Tab;
 use crate::win::picker::Picker;
 use crate::win::{self, admin, autostart, windows};
@@ -18,6 +20,13 @@ pub const TITLE: &str = "kamoi 設定";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x7D, 0xE1);
 const TABS_WIDTH: f32 = 156.0;
+/// How high the list of menu items grows before it scrolls, to leave the fields of the selected one in sight.
+const MENU_LIST_HEIGHT: f32 = 240.0;
+/// The height of the window that the list leaves to the rest, so that a low window keeps fields in sight under it.
+const MENU_ROOM_BESIDE_LIST: f32 = 264.0;
+/// Deeper items are not set further in, so that their names can still be read.
+const MENU_INDENT_LEVELS: usize = 12;
+const FIELD_LABEL_WIDTH: f32 = 100.0;
 
 /// How long a change waits for further ones, so that dragging a slider shows its effect without writing at every step.
 const SAVE_AFTER: Duration = Duration::from_millis(120);
@@ -65,6 +74,15 @@ impl Starting {
     }
 }
 
+/// A question in a window of its own, over the settings.
+#[derive(Clone, Copy)]
+enum Prompt {
+    /// Whether to remove the selected submenu with what is in it.
+    Delete,
+    /// What to do with the changes to the desktop menu before the window closes.
+    Close,
+}
+
 struct App {
     tab: Tab,
     config: Config,
@@ -88,6 +106,14 @@ struct App {
     /// Whether `win::accept` has been called for the window, which exists only after `new`.
     accepts_close: bool,
     engine_checked: Instant,
+    /// The items of the desktop menu as edited, which the settings get only by "Apply".
+    menu: Draft,
+    /// Counts the changes of which item the fields edit, so that the cursor and the undo history of one item do not pass on to
+    /// another.
+    menu_serial: u64,
+    /// Whether the list has to scroll to the selected item.
+    menu_reveal: bool,
+    prompt: Option<Prompt>,
 }
 
 impl App {
@@ -110,6 +136,10 @@ impl App {
         };
         let (admin, admin_error) = admin_state();
         Self {
+            menu: Draft::of(&config.desktop_menu),
+            menu_serial: 0,
+            menu_reveal: false,
+            prompt: None,
             tab: Tab::General,
             saved: config.clone(),
             config,
@@ -145,9 +175,25 @@ impl App {
     }
 
     fn save(&mut self) {
-        self.changed_at = None;
         self.saved = self.config.clone();
-        match self.config.save(&crate::config_path()) {
+        let result = self.config.save(&crate::config_path());
+        self.finish_save(result);
+    }
+
+    /// Saves the settings with the items of the desktop menu as edited; tells whether that worked.
+    fn apply_menu(&mut self) -> bool {
+        let result = self.menu.apply(&mut self.config, |config| config.save(&crate::config_path()));
+        let applied = result.is_ok();
+        if applied {
+            self.saved = self.config.clone();
+        }
+        self.finish_save(result);
+        applied
+    }
+
+    fn finish_save(&mut self, result: Result<(), String>) {
+        self.changed_at = None;
+        match result {
             Ok(()) => {
                 self.error = None;
                 win::tell_engine_to_reload();
@@ -167,6 +213,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    // (not in `ui`, which is not called while the window is minimized)
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.ask_before_closing(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.engine_checked.elapsed() > Duration::from_secs(1) {
@@ -190,6 +243,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.tab_list(ui, switched));
         egui::CentralPanel::default().show(ui, |ui| self.content(ui, frame));
         self.running_apps_window(&ctx);
+        self.prompt_window(&ctx);
         self.save_changes(&ctx);
     }
 
@@ -229,7 +283,8 @@ impl App {
     /// whatever has the focus. Tells whether the tab changed.
     fn switch_tab(&mut self, ctx: &egui::Context) -> bool {
         // (the crosshair is tracked and dropped by the code that draws it, and the list of applications adds to its tab)
-        if self.picker.is_some() || self.running.is_some() {
+        // (and a question in a window of its own is about what is behind it)
+        if self.picker.is_some() || self.running.is_some() || self.prompt.is_some() {
             return false;
         }
         // (the pattern without Shift matches with it too, so the one with it comes first)
@@ -281,6 +336,10 @@ impl App {
                 Frame::new().inner_margin(Margin { left: 6, right: 12, top: 4, bottom: 0 }).show(ui, |ui| self.banners(ui));
             });
         }
+        // (outside the scroll area too)
+        if self.tab == Tab::DesktopMenu {
+            self.apply_bar(ui);
+        }
         // (each tab keeps its own scroll position)
         egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
             // (room for the scroll bar, which floats over the content)
@@ -296,6 +355,7 @@ impl App {
                         self.exclusion_section(ui, frame);
                     }
                     Tab::Dim => self.dim_section(ui),
+                    Tab::DesktopMenu => self.menu_section(ui, frame),
                 });
             });
         });
@@ -580,6 +640,303 @@ impl App {
     }
 }
 
+/// The desktop menu tab.
+impl App {
+    fn menu_section(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let was_on = self.config.desktop_menu.enabled;
+        let mut on = was_on;
+        section(
+            ui,
+            "デスクトップメニュー",
+            "デスクトップの何も無い場所をダブルクリックすると開きます",
+            &mut on,
+            Some(|ui: &mut Ui| {
+                ui.separator();
+                let focus_selected = self.menu_buttons(ui);
+                self.menu_list(ui, focus_selected);
+                let serial = self.menu_serial;
+                if let Some(item) = self.menu.selected_item_mut() {
+                    item_fields(ui, item, serial, frame);
+                }
+            }),
+        );
+        if on != was_on {
+            self.menu.turn(&mut self.config.desktop_menu, on);
+        }
+    }
+
+    /// Tells whether the focus has to go to the selected row, because the button that had it cannot be pressed again.
+    fn menu_buttons(&mut self, ui: &mut Ui) -> bool {
+        let mut added = None;
+        let mut moved = None;
+        let mut move_had_focus = false;
+        let mut remove = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button("追加 ▼", |ui| {
+                for item in menu_edit::new_items() {
+                    let button = ui.add_enabled(self.menu.can_add(&item), egui::Button::new(menu_edit::kind_label(&item)));
+                    // (only the depth limit keeps an item from being added)
+                    if button.on_disabled_hover_text(depth_limit()).clicked() {
+                        added = Some(item);
+                        ui.close();
+                    }
+                }
+            });
+            for (label, direction) in
+                [("上へ", Direction::Up), ("下へ", Direction::Down), ("中へ", Direction::In), ("外へ", Direction::Out)]
+            {
+                let mut button = ui.add_enabled(self.menu.can_move(direction), egui::Button::new(label));
+                // (not while the feature is off, which disables the button for another reason)
+                if direction == Direction::In && ui.is_enabled() && self.menu.is_too_deep_to_move_in() {
+                    button = button.on_disabled_hover_text(depth_limit());
+                }
+                if button.clicked() {
+                    moved = Some(direction);
+                    move_had_focus = button.has_focus();
+                }
+            }
+            remove = ui.add_enabled(self.menu.selected_item().is_some(), egui::Button::new("削除")).clicked();
+        });
+        if let Some(item) = added {
+            self.menu.add(item);
+            self.show_other_item();
+        }
+        if let Some(direction) = moved {
+            self.menu.move_selected(direction);
+            self.menu_reveal = true;
+        }
+        if remove {
+            if self.menu.inside_selected() > 0 {
+                self.prompt = Some(Prompt::Delete);
+            } else {
+                self.menu.remove_selected();
+                self.show_other_item();
+            }
+        }
+        move_had_focus && moved.is_some_and(|direction| !self.menu.can_move(direction))
+    }
+
+    /// To be called when the selected place may hold another item than before.
+    fn show_other_item(&mut self) {
+        self.menu_serial += 1;
+        self.menu_reveal = true;
+    }
+
+    fn menu_list(&mut self, ui: &mut Ui, focus_selected: bool) {
+        let mut clicked = None;
+        Frame::new()
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                let height = MENU_LIST_HEIGHT.min(ui.ctx().content_rect().height() - MENU_ROOM_BESIDE_LIST);
+                let list = egui::ScrollArea::vertical().id_salt("menu_list").max_height(height).auto_shrink([false, true]);
+                list.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let rows = self.menu.rows();
+                    if rows.is_empty() {
+                        ui.label(RichText::new("（項目がありません）").weak());
+                    }
+                    for (place, item) in rows {
+                        let selected = self.menu.selected.as_ref() == Some(&place);
+                        let response = menu_row(ui, item, place.len() - 1, selected);
+                        if selected && self.menu_reveal {
+                            response.scroll_to_me(None);
+                        }
+                        if selected && focus_selected {
+                            response.request_focus();
+                        }
+                        if response.clicked() && !selected {
+                            clicked = Some(place);
+                        }
+                    }
+                });
+            });
+        self.menu_reveal = false;
+        if clicked.is_some() {
+            self.menu.selected = clicked;
+            self.show_other_item();
+        }
+    }
+
+    /// "Apply" and "Revert", at the foot of the tab.
+    fn apply_bar(&mut self, ui: &mut Ui) {
+        let changed = self.menu.is_changed(&self.config.desktop_menu);
+        let mut apply = false;
+        let mut revert = false;
+        egui::Panel::bottom("menu_apply").show(ui, |ui| {
+            // (a fixed id, as for the tab: a notice above must not change those of the buttons)
+            ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("apply_bar")), |ui| {
+                // (in one row with the buttons: a bar that grew on the first change would cut off the row just revealed in the
+                // list)
+                ui.horizontal_wrapped(|ui| {
+                    apply = ui.add_enabled(changed, egui::Button::new("適用")).clicked();
+                    revert = ui.add_enabled(changed, egui::Button::new("元に戻す")).clicked();
+                    if changed {
+                        ui.label(RichText::new("適用していない変更があります").color(ui.visuals().warn_fg_color));
+                    }
+                });
+            });
+        });
+        if apply {
+            self.apply_menu();
+        }
+        if revert {
+            self.menu.revert(&self.config.desktop_menu);
+            self.show_other_item();
+        }
+    }
+
+    /// Keeps the window open while there are changes that have not been applied, and asks what to do with them.
+    fn ask_before_closing(&mut self, ctx: &egui::Context) {
+        // (`--quit` must not wait for an answer)
+        if !self.menu.is_changed(&self.config.desktop_menu) || win::is_quitting() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // (closed from the taskbar, the window may be minimized)
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.prompt = Some(Prompt::Close);
+        self.running = None;
+        ctx.request_repaint();
+    }
+
+    fn prompt_window(&mut self, ctx: &egui::Context) {
+        match self.prompt {
+            Some(Prompt::Delete) => self.delete_prompt(ctx),
+            Some(Prompt::Close) => self.close_prompt(ctx),
+            None => {}
+        }
+    }
+
+    fn delete_prompt(&mut self, ctx: &egui::Context) {
+        let name = self.menu.selected_item().map_or("", menu_edit::title);
+        let question = format!("「{name}」と、中の {} 個の項目を削除しますか？", self.menu.inside_selected());
+        let modal = egui::Modal::new(egui::Id::unique("delete_menu_item")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(question);
+            ui.horizontal_wrapped(|ui| (ui.button("削除する").clicked(), ui.button("やめる").clicked())).inner
+        });
+        let (remove, keep) = modal.inner;
+        if remove {
+            self.menu.remove_selected();
+            self.show_other_item();
+        }
+        if remove || keep || modal.should_close() {
+            self.prompt = None;
+        }
+    }
+
+    fn close_prompt(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::unique("unapplied_menu")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label("デスクトップメニューの変更を適用していません。");
+            ui.horizontal_wrapped(|ui| {
+                (ui.button("適用して閉じる").clicked(), ui.button("破棄して閉じる").clicked(), ui.button("編集に戻る").clicked())
+            })
+            .inner
+        });
+        let (apply, discard, back) = modal.inner;
+        if discard {
+            self.menu.revert(&self.config.desktop_menu);
+            self.show_other_item();
+        }
+        // (if saving fails, the window stays to show why)
+        if discard || (apply && self.apply_menu()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if apply || discard || back || modal.should_close() {
+            self.prompt = None;
+        }
+    }
+}
+
+/// Why an item cannot go deeper.
+fn depth_limit() -> String {
+    format!("サブメニューは {} 段までです", menu_edit::MAX_SUBMENU_DEPTH)
+}
+
+/// One line of the list of menu items, set in by the submenus it is in.
+fn menu_row(ui: &mut Ui, item: &MenuItem, depth: usize, selected: bool) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.add_space(16.0 * depth.min(MENU_INDENT_LEVELS) as f32);
+        let kind = RichText::new(menu_edit::kind_label(item));
+        // (the weak colour cannot be read on the fill of the selected row)
+        let kind = if selected { kind } else { kind.weak() };
+        let button = egui::Button::selectable(selected, menu_edit::title(item))
+            .right_text(kind)
+            .truncate()
+            .min_size(vec2(ui.available_width(), 0.0));
+        ui.add(button)
+    })
+    .inner
+}
+
+/// The fields of the selected menu item.
+fn item_fields(ui: &mut Ui, item: &mut MenuItem, serial: u64, frame: &eframe::Frame) {
+    // (ids that change with the item being edited and with nothing else)
+    let id = |field: &str| egui::Id::unique(("menu_item", field, serial));
+    let dialog = || rfd::FileDialog::new().set_parent(frame);
+    let text = |ui: &mut Ui, label: &str, value: &mut String| {
+        text_field(ui, label, id(label), value, false);
+    };
+    let folder = |ui: &mut Ui, label: &str, value: &mut String| {
+        if text_field(ui, label, id(label), value, true)
+            && let Some(path) = dialog().pick_folder()
+        {
+            *value = path.display().to_string();
+        }
+    };
+    match item {
+        MenuItem::Folder { name, path } => {
+            text(ui, "名前", name);
+            folder(ui, "場所", path);
+            hint(ui, "shell: で始まる名前や ::{CLSID} も使えます");
+        }
+        MenuItem::Submenu { name, .. } | MenuItem::Settings { name } => text(ui, "名前", name),
+        MenuItem::Command { name, program, args, working_dir } => {
+            text(ui, "名前", name);
+            if text_field(ui, "ファイル", id("ファイル"), program, true)
+                && let Some(path) =
+                    dialog().add_filter("実行ファイル", &["exe", "com", "bat", "cmd"]).add_filter("すべてのファイル", &["*"]).pick_file()
+            {
+                *program = path.display().to_string();
+            }
+            text(ui, "引数", args);
+            folder(ui, "作業フォルダー", working_dir);
+            hint(ui, "作業フォルダーが空なら、実行するファイルのあるフォルダーになります");
+        }
+        MenuItem::Separator => {}
+    }
+}
+
+/// A labelled line of text, with a button to browse if `browse`; tells whether that was clicked.
+fn text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, browse: bool) -> bool {
+    ui.horizontal(|ui| {
+        let size = vec2(FIELD_LABEL_WIDTH, ui.spacing().interact_size.y);
+        let label = ui
+            .allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(FIELD_LABEL_WIDTH);
+                ui.label(label)
+            })
+            .inner;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let clicked = browse && ui.button("参照…").clicked();
+            ui.add(egui::TextEdit::singleline(value).id(id).desired_width(f32::INFINITY)).labelled_by(label.id);
+            clicked
+        })
+        .inner
+    })
+    .inner
+}
+
+fn hint(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).weak().size(12.0));
+}
+
 fn admin_state() -> (admin::State, Option<String>) {
     match admin::state() {
         Ok(state) => (state, None),
@@ -709,7 +1066,10 @@ fn set_fonts(ctx: &egui::Context) {
 mod tests {
     use super::*;
     use egui::accesskit::Node;
-    use egui::{Event, OutputCommand, PlatformOutput, PointerButton, Pos2, RawInput, Rect, Role, pos2};
+    use egui::{
+        Event, FullOutput, OutputCommand, PlatformOutput, PointerButton, Pos2, RawInput, Rect, Role, ViewportCommand, ViewportEvent,
+        ViewportId, pos2,
+    };
 
     fn app_on_the_dim_tab(error: Option<&str>) -> App {
         App {
@@ -731,16 +1091,80 @@ mod tests {
             engine_is_elevated: false,
             accepts_close: true,
             engine_checked: Instant::now(),
+            menu: Draft::default(),
+            menu_serial: 0,
+            menu_reveal: false,
+            prompt: None,
         }
+    }
+
+    /// The desktop menu tab with the feature on.
+    fn app_on_the_menu_tab(applied: Vec<MenuItem>, draft: Draft) -> App {
+        let mut app = App { tab: Tab::DesktopMenu, menu: draft, ..app_on_the_dim_tab(None) };
+        app.config.desktop_menu.enabled = true;
+        app.config.desktop_menu.items = Some(applied);
+        app
+    }
+
+    fn submenu(items: Vec<MenuItem>) -> MenuItem {
+        MenuItem::Submenu { name: "submenu".into(), items }
     }
 
     /// Draws one frame.
     fn draw(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> PlatformOutput {
+        run(ctx, app, RawInput { events, ..Default::default() }).platform_output
+    }
+
+    // (not through `App::ui`, which saves changes to the real settings file and looks for the resident process)
+    fn run(ctx: &egui::Context, app: &mut App, input: RawInput) -> FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
-        let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| app.content(ui, &mut frame));
+        let mut output = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            eframe::App::logic(app, &ctx, &mut frame);
+            app.content(ui, &mut frame);
+            app.prompt_window(&ctx);
+        });
         // (egui panics when it is dropped with textures nobody has taken)
         output.textures_delta.clear();
-        output.platform_output
+        output
+    }
+
+    /// Draws a frame in which the window is asked to close; gives what it is told to do.
+    fn request_close(ctx: &egui::Context, app: &mut App) -> Vec<ViewportCommand> {
+        let mut input = RawInput::default();
+        input.viewports.get_mut(&ViewportId::ROOT).unwrap().events.push(ViewportEvent::Close);
+        commands(run(ctx, app, input))
+    }
+
+    fn commands(mut output: FullOutput) -> Vec<ViewportCommand> {
+        output.viewport_output.remove(&ViewportId::ROOT).unwrap().commands
+    }
+
+    /// Clicks the button with the label; gives the output of the frame in which it is let go.
+    fn click(ctx: &egui::Context, app: &mut App, label: &str) -> FullOutput {
+        click_on(ctx, app, |n| is_button(n, label))
+    }
+
+    /// Clicks the widget that `is_it` picks; gives the output of the frame in which the button is let go.
+    fn click_on(ctx: &egui::Context, app: &mut App, is_it: impl Fn(&Node) -> bool) -> FullOutput {
+        let at = place(draw(ctx, app, vec![]), is_it).center();
+        draw(ctx, app, vec![Event::PointerMoved(at), button(at, true)]);
+        run(ctx, app, RawInput { events: vec![button(at, false)], ..Default::default() })
+    }
+
+    /// Clicks into the field with the text, to edit it from the next frame on.
+    fn focus_field(ctx: &egui::Context, app: &mut App, text: &str) {
+        click_on(ctx, app, |n| n.role() == Role::TextInput && n.value() == Some(text));
+        // (egui keeps the text to go back to only once it has drawn the field with the focus)
+        draw(ctx, app, vec![]);
+    }
+
+    fn is_button(node: &Node, label: &str) -> bool {
+        node.role() == Role::Button && node.label() == Some(label)
+    }
+
+    fn shows_button(ctx: &egui::Context, app: &mut App, label: &str) -> bool {
+        draw(ctx, app, vec![]).accesskit_update.unwrap().nodes.iter().any(|(_, n)| is_button(n, label))
     }
 
     /// Where the widget is that `is_it` picks.
@@ -794,5 +1218,83 @@ mod tests {
         let copied = draw(&ctx, &mut app, vec![Event::Copy]).commands;
 
         assert_eq!(copied, [OutputCommand::CopyText("some error text".into())]);
+    }
+
+    #[test]
+    fn deleting_asks_first_only_for_a_submenu_with_items_in_it() {
+        for (case, item, asks) in [("with an item", submenu(vec![MenuItem::Separator]), true), ("empty", submenu(vec![]), false)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let items = vec![item];
+            let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: Some(vec![0]) });
+
+            click(&ctx, &mut app, "削除");
+
+            let left = if asks { items } else { vec![] };
+            assert_eq!((shows_button(&ctx, &mut app, "削除する"), app.menu.items), (asks, left), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_submenu_with_items_in_it_is_deleted_only_if_the_answer_says_so() {
+        let items = vec![submenu(vec![MenuItem::Separator])];
+        for (answer, left) in [("削除する", vec![]), ("やめる", items.clone())] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: Some(vec![0]) });
+            click(&ctx, &mut app, "削除");
+
+            click(&ctx, &mut app, answer);
+
+            assert_eq!((shows_button(&ctx, &mut app, answer), app.menu.items), (false, left), "{answer}");
+        }
+    }
+
+    #[test]
+    fn undoing_in_a_field_does_not_bring_in_the_text_of_the_item_selected_before() {
+        let named = |name: &str| MenuItem::Settings { name: name.into() };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let items = vec![named("first"), named("second")];
+        let mut app = app_on_the_menu_tab(items.clone(), Draft { items, selected: Some(vec![0]) });
+        focus_field(&ctx, &mut app, "first");
+        draw(&ctx, &mut app, vec![Event::Text(" edited".into())]);
+        click_on(&ctx, &mut app, |n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("second")));
+        focus_field(&ctx, &mut app, "second");
+
+        let undo =
+            Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::CTRL };
+        draw(&ctx, &mut app, vec![undo]);
+
+        assert_eq!(app.menu, Draft { items: vec![named("first edited"), named("second")], selected: Some(vec![1]) });
+    }
+
+    #[test]
+    fn a_request_to_close_is_held_back_with_a_question_only_while_there_are_unapplied_changes() {
+        for (case, draft, asks) in [("changed", vec![], true), ("unchanged", vec![MenuItem::Separator], false)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = app_on_the_menu_tab(vec![MenuItem::Separator], Draft { items: draft, selected: None });
+
+            let cancelled = request_close(&ctx, &mut app).contains(&ViewportCommand::CancelClose);
+
+            assert_eq!((cancelled, shows_button(&ctx, &mut app, "破棄して閉じる")), (asks, asks), "{case}");
+        }
+    }
+
+    #[test]
+    fn discarding_the_changes_reverts_them_and_closes_while_going_back_to_editing_does_neither() {
+        let applied = vec![MenuItem::Separator];
+        for (answer, closes, left) in [("破棄して閉じる", true, applied.clone()), ("編集に戻る", false, vec![])] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = app_on_the_menu_tab(applied.clone(), Draft::default());
+            request_close(&ctx, &mut app);
+
+            let closed = commands(click(&ctx, &mut app, answer)).contains(&ViewportCommand::Close);
+
+            assert_eq!((closed, shows_button(&ctx, &mut app, answer)), (closes, false), "{answer}");
+            assert_eq!((app.menu.items, app.config.desktop_menu.items), (left, Some(applied.clone())), "{answer}");
+        }
     }
 }

@@ -15,6 +15,7 @@ mod double_click;
 mod geometry;
 mod launch;
 mod menu;
+mod menu_edit;
 #[cfg(windows)]
 mod settings_ui;
 mod standard_menu;

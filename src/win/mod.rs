@@ -17,9 +17,11 @@ use std::time::{Duration, Instant};
 
 use ::windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use ::windows::Win32::System::Com::{COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, FindWindowW, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, MSGFLT_ALLOW,
     PostMessageW, RegisterClassW, WM_CLOSE, WNDCLASSW, WS_POPUP,
@@ -176,8 +178,30 @@ fn dismiss_menus(keep: HWND) {
     }
 }
 
+/// A mutex that exists while a `--quit` runs.
+const QUITTING: &str = r"Local\kamoi.quit";
+
+/// Whether a `--quit` runs: a request to close a window is then taken to come from it, not from the user.
+pub fn is_quitting() -> bool {
+    let name = wide(QUITTING);
+    let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if mutex.is_null() {
+        // (that of a `--quit` with other rights may not be opened, but it is there)
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    drop(unsafe { OwnedHandle::from_raw_handle(mutex) });
+    true
+}
+
+/// A mutex with the name, which exists as long as a handle to it does.
+fn named_mutex(name: &str) -> Option<OwnedHandle> {
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
+    (!mutex.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(mutex) })
+}
+
 /// Ends the resident process, open desktop menus and the settings window, and waits until all are gone.
 pub fn quit() -> Result<(), String> {
+    let _quitting = named_mutex(QUITTING);
     if close(engine_window) && close(menu_window) && close(settings_window) {
         Ok(())
     } else {
