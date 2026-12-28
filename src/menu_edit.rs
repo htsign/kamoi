@@ -106,10 +106,45 @@ impl Draft {
     /// Moves the selected item, with all that is in it, and keeps it selected. Does nothing if it cannot move that way.
     pub fn move_selected(&mut self, direction: Direction) {
         let Some(to) = self.destination(direction) else { return };
-        let Some(from) = self.selected.take() else { return };
-        let item = take(&mut self.items, &from);
-        insert(&mut self.items, &to, item);
-        self.selected = Some(to);
+        self.relocate(to);
+    }
+
+    /// Where the selected item goes if dropped on the row of the item at `onto`, or below all rows for `None`. `height` is how far down
+    /// the row the pointer is, from 0 at its top to 1 at its bottom. The place is the one to insert at before the item is taken out.
+    /// `None` if nothing would change or the item cannot go there: into itself, or deeper than it is and past [`MAX_SUBMENU_DEPTH`].
+    pub fn place_to_drop(&self, onto: Option<&[usize]>, height: f32) -> Option<Vec<usize>> {
+        let item = self.selected_item()?;
+        let from = self.selected.as_deref()?;
+        let place = match onto {
+            None => vec![self.items.len()],
+            Some(onto) => {
+                let (&at, parent) = onto.split_last()?;
+                let beside = |at| [parent, &[at]].concat();
+                let inside = |at| [onto, &[at]].concat();
+                match item_at(&self.items, onto)? {
+                    MenuItem::Submenu { .. } if height < 0.25 => beside(at),
+                    MenuItem::Submenu { items, .. } if height < 0.75 => inside(items.len()),
+                    // (right below the row of a submenu with items is the start of those)
+                    MenuItem::Submenu { items, .. } if !items.is_empty() => inside(0),
+                    MenuItem::Submenu { .. } => beside(at + 1),
+                    _ => beside(if height < 0.5 { at } else { at + 1 }),
+                }
+            }
+        };
+        let deeper = place.len() > from.len();
+        if deeper && (place.starts_with(from) || !fits(place.len() - 1, submenu_levels(item))) {
+            return None;
+        }
+        (after_taking(from, &place) != from).then_some(place)
+    }
+
+    /// Moves the selected item, with all that is in it, to a place from [`Draft::place_to_drop`], and keeps it selected.
+    pub fn drop_selected(&mut self, place: &[usize]) {
+        if self.selected_item().is_none() {
+            return;
+        }
+        let Some(from) = self.selected.as_deref() else { return };
+        self.relocate(after_taking(from, place));
     }
 
     /// Whether `item` can be added: a submenu cannot where it, or one in it, would be too deep.
@@ -147,6 +182,14 @@ impl Draft {
             Some(MenuItem::Submenu { items, .. }) => count(items),
             _ => 0,
         }
+    }
+
+    /// Takes the selected item out and puts it where it then is at `to`, still selected.
+    fn relocate(&mut self, to: Vec<usize>) {
+        let Some(from) = self.selected.take() else { return };
+        let item = take(&mut self.items, &from);
+        insert(&mut self.items, &to, item);
+        self.selected = Some(to);
     }
 
     /// Where [`Draft::add`] puts `item`, or `None` if it cannot be added.
@@ -264,6 +307,19 @@ fn list_mut<'a>(items: &'a mut Vec<MenuItem>, place: &[usize]) -> Option<&'a mut
     })
 }
 
+/// What `place` is once the item at `from` has been taken out, which moves up those after it in its list.
+fn after_taking(from: &[usize], place: &[usize]) -> Vec<usize> {
+    let mut after = place.to_vec();
+    if let Some((&at, parent)) = from.split_last()
+        && place.starts_with(parent)
+        && let Some(number) = after.get_mut(parent.len())
+        && *number > at
+    {
+        *number -= 1;
+    }
+    after
+}
+
 /// Takes the item at `place` out of its list. There has to be one.
 fn take(items: &mut Vec<MenuItem>, place: &[usize]) -> MenuItem {
     let (&at, parent) = place.split_last().expect("the place of an item is not empty");
@@ -356,6 +412,13 @@ mod tests {
         can_move
     }
 
+    /// Where the selected item goes if dropped on the row with the name `onto`, or below all rows for `None`.
+    fn place_to_drop(before: &str, onto: Option<&str>, height: f32) -> Option<Vec<usize>> {
+        let draft = draft(before);
+        let onto = onto.map(|name| draft.rows().into_iter().find(|(_, item)| title(item) == name).unwrap().0);
+        draft.place_to_drop(onto.as_deref(), height)
+    }
+
     /// Whether `item`, a single one, can be added, and the draft after adding it.
     fn added(before: &str, item: &str) -> (bool, String) {
         let mut before = draft(before);
@@ -421,6 +484,63 @@ mod tests {
             ("nothing selected", &within(7, "s() t()"), false),
         ] {
             assert_eq!(draft(before).is_too_deep_to_move_in(), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_part_of_the_row_under_the_pointer_decides_where_the_selected_item_is_dropped() {
+        for (case, before, onto, height, expected) in [
+            ("the end of the upper half of an item", "a b *c", Some("b"), 0.499, vec![1]),
+            ("the start of the lower half of an item", "a b c *d", Some("b"), 0.5, vec![2]),
+            ("the lower half of the last item in a submenu", "a s(b) *c", Some("b"), 0.5, vec![1, 1]),
+            ("the end of the top quarter of a submenu", "a s(b c) *d", Some("s"), 0.249, vec![1]),
+            ("the start of the middle of a submenu", "a s(b c) *d", Some("s"), 0.25, vec![1, 2]),
+            ("the end of the middle of a submenu", "a s(b c) *d", Some("s"), 0.749, vec![1, 2]),
+            ("the start of the bottom quarter of a submenu", "a s(b c) *d", Some("s"), 0.75, vec![1, 0]),
+            ("the bottom quarter of an empty submenu", "s() a *b", Some("s"), 0.75, vec![1]),
+            ("the middle of the submenu it is in", "s(a *b c)", Some("s"), 0.5, vec![0, 3]),
+            ("below all rows", "s(a *b)", None, 0.0, vec![1]),
+            ("a submenu that then is on the 8th level", &within(6, "s() *t()"), Some("s"), 0.5, vec![0; 8]),
+            ("a submenu below the 8th level that gets no deeper", &within(8, "a *s()"), Some("a"), 0.0, vec![0; 9]),
+        ] {
+            assert_eq!(place_to_drop(before, onto, height), Some(expected), "{case}");
+        }
+    }
+
+    #[test]
+    fn there_is_no_place_to_drop_where_the_selected_item_cannot_go_or_nothing_would_change() {
+        for (case, before, onto, height) in [
+            ("nothing selected", "a b", Some("a"), 0.0),
+            ("an item in the dragged submenu", "*s(a b) c", Some("b"), 0.0),
+            ("the middle of the dragged submenu", "*s(a) b", Some("s"), 0.5),
+            ("the bottom quarter of the dragged submenu", "*s(a) b", Some("s"), 0.75),
+            ("right before itself", "a *b c", Some("a"), 0.5),
+            ("right after itself", "a *b c", Some("c"), 0.0),
+            ("the end of the list it is the last of", "a *b", None, 0.0),
+            ("into a submenu where it would be on the 9th level", &within(7, "s() *t()"), Some("s"), 0.5),
+            ("beside an item where it would be on the 9th level", &within(7, "s(a) *t()"), Some("a"), 0.0),
+        ] {
+            assert_eq!(place_to_drop(before, onto, height), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_dropped_item_is_at_the_place_it_was_dropped_on_and_stays_selected() {
+        for (case, before, place, after) in [
+            ("further up in its list", "a b *c", vec![0], "*c a b"),
+            ("further down in its list", "*a b c", vec![2], "b *a c"),
+            ("into a submenu above", "s(a) *b", vec![0, 1], "s(a *b)"),
+            ("into a submenu further down in its list", "*a s(b)", vec![1, 1], "s(b *a)"),
+            ("from a submenu into one further down in it", "s(*a t(b)) c", vec![0, 1, 1], "s(t(b *a)) c"),
+            ("into a submenu further down in another list", "s(*a b) t(c)", vec![1, 1], "s(b) t(c *a)"),
+            ("out of a submenu", "s(*a b) c", vec![1], "s(b) *a c"),
+            ("a submenu with all that is in it", "a *s(b t(c))", vec![0], "*s(b t(c)) a"),
+        ] {
+            let mut draft = draft(before);
+
+            draft.drop_selected(&place);
+
+            assert_eq!(text(&draft.items, draft.selected.as_deref()), after, "{case}");
         }
     }
 
@@ -491,12 +611,18 @@ mod tests {
             draft.remove_selected();
             can_remove
         };
-        let operations: [(&str, Operation, bool, &str); 8] = [
+        let drop: Operation = |draft| {
+            let can_drop = draft.place_to_drop(None, 0.0).is_some();
+            draft.drop_selected(&[0]);
+            can_drop
+        };
+        let operations: [(&str, Operation, bool, &str); 9] = [
             ("move up", |draft| try_to_move(draft, Direction::Up), false, "s(t()) b"),
             ("move down", |draft| try_to_move(draft, Direction::Down), false, "s(t()) b"),
             ("move in", |draft| try_to_move(draft, Direction::In), false, "s(t()) b"),
             ("move out", |draft| try_to_move(draft, Direction::Out), false, "s(t()) b"),
             ("too deep to move in", |draft| draft.is_too_deep_to_move_in(), false, "s(t()) b"),
+            ("drop", drop, false, "s(t()) b"),
             ("add", add, true, "s(t()) b *n"),
             ("remove", remove, false, "s(t()) b"),
             ("count what is in it", |draft| draft.inside_selected() > 0, false, "s(t()) b"),

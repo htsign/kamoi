@@ -5,8 +5,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers,
-    RichText, Sense, Slider, Stroke, StrokeKind, Ui, Vec2, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame, Key, Layout, Margin,
+    Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Slider, Stroke, StrokeKind, Ui, Vec2,
+    scroll_area::{DragScroll, ScrollSource},
+    vec2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE};
 
@@ -26,6 +28,11 @@ const MENU_LIST_HEIGHT: f32 = 240.0;
 const MENU_ROOM_BESIDE_LIST: f32 = 264.0;
 /// Deeper items are not set further in, so that their names can still be read.
 const MENU_INDENT_LEVELS: usize = 12;
+/// How far to the left or the right of the list a dragged item can be let go and still move. Further out, it is left where it was.
+const MENU_DROP_REACH: f32 = 48.0;
+/// How near the top or the bottom of the list the pointer makes it scroll during a drag, and how fast it then does, per second.
+const MENU_SCROLL_ZONE: f32 = 24.0;
+const MENU_SCROLL_SPEED: f32 = 400.0;
 const FIELD_LABEL_WIDTH: f32 = 100.0;
 
 /// How long a change waits for further ones, so that dragging a slider shows its effect without writing at every step.
@@ -83,6 +90,24 @@ enum Prompt {
     Close,
 }
 
+/// A drag of the selected menu item in the list.
+#[derive(Clone, Copy)]
+struct MenuDrag {
+    /// `App::menu_serial` when it began. Another one means that the selected item is not the dragged one any more.
+    serial: u64,
+    /// Where the pointer was seen last: it may not be known for a while outside the window.
+    pointer: Pos2,
+    /// Where the list is to scroll to in the next frame, as the pointer is near one of its ends.
+    scroll_to: Option<f32>,
+}
+
+/// One row of the list of menu items, as drawn.
+struct MenuRow {
+    place: Vec<usize>,
+    rect: Rect,
+    is_submenu: bool,
+}
+
 struct App {
     tab: Tab,
     config: Config,
@@ -113,6 +138,7 @@ struct App {
     menu_serial: u64,
     /// Whether the list has to scroll to the selected item.
     menu_reveal: bool,
+    menu_drag: Option<MenuDrag>,
     prompt: Option<Prompt>,
 }
 
@@ -139,6 +165,7 @@ impl App {
             menu: Draft::of(&config.desktop_menu),
             menu_serial: 0,
             menu_reveal: false,
+            menu_drag: None,
             prompt: None,
             tab: Tab::General,
             saved: config.clone(),
@@ -217,6 +244,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.ask_before_closing(ctx);
+        }
+        // (winit reports no release of a button let go while the window has no focus, and egui keeps it held. A press that has
+        // not become a drag yet is dropped too)
+        if self.tab == Tab::DesktopMenu && !ctx.input(|i| i.raw.focused) {
+            self.menu_drag = None;
+            ctx.stop_dragging();
         }
     }
 
@@ -339,6 +372,9 @@ impl App {
         // (outside the scroll area too)
         if self.tab == Tab::DesktopMenu {
             self.apply_bar(ui);
+        } else if self.menu_drag.take().is_some() {
+            // (the list that would end the drag is not drawn on another tab)
+            ui.ctx().stop_dragging();
         }
         // (each tab keeps its own scroll position)
         egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
@@ -724,19 +760,39 @@ impl App {
 
     fn menu_list(&mut self, ui: &mut Ui, focus_selected: bool) {
         let mut clicked = None;
-        Frame::new()
+        let mut pulled = None;
+        let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
+        let (mouse_press, mouse) = ui.input(|i| {
+            // (a finger comes with touch events, even as it leaves. `any_touches` alone misses that frame, and stays true if the
+            // lift of a finger never comes in, so it cannot tell whose a press is)
+            let touch = i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. }));
+            (!touch && i.pointer.primary_pressed(), !touch && !i.any_touches() && (i.pointer.any_down() || i.pointer.any_released()))
+        });
+        // (the pressed row is dragged from the press on, so only this tells a drag from a click)
+        let far = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| a.distance(b) > click_reach));
+        let list = Frame::new()
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
                 let height = MENU_LIST_HEIGHT.min(ui.ctx().content_rect().height() - MENU_ROOM_BESIDE_LIST);
-                let list = egui::ScrollArea::vertical().id_salt("menu_list").max_height(height).auto_shrink([false, true]);
+                let mut list = egui::ScrollArea::vertical()
+                    .id_salt("menu_list")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    // (a swipe scrolls, while a drag by the mouse moves an item. The area has to be there before a finger comes
+                    // down, so it is left out only while a mouse button is held)
+                    .scroll_source(ScrollSource { drag: if mouse { DragScroll::Never } else { DragScroll::Always }, ..Default::default() });
+                if let Some(offset) = self.menu_drag.and_then(|drag| drag.scroll_to) {
+                    list = list.vertical_scroll_offset(offset);
+                }
                 list.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let rows = self.menu.rows();
                     if rows.is_empty() {
                         ui.label(RichText::new("（項目がありません）").weak());
                     }
+                    let mut drawn = Vec::new();
                     for (place, item) in rows {
                         let selected = self.menu.selected.as_ref() == Some(&place);
                         let response = menu_row(ui, item, place.len() - 1, selected);
@@ -747,16 +803,98 @@ impl App {
                             response.request_focus();
                         }
                         if response.clicked() && !selected {
-                            clicked = Some(place);
+                            clicked = Some(place.clone());
                         }
+                        // (rows do not sense drags, which would keep a swipe from the list and the tab)
+                        if mouse_press && response.is_pointer_button_down_on() {
+                            ui.ctx().set_dragged_id(response.id);
+                        }
+                        if far && response.dragged_by(PointerButton::Primary) {
+                            pulled = Some(place.clone());
+                        }
+                        drawn.push(MenuRow { place, rect: response.rect, is_submenu: matches!(item, MenuItem::Submenu { .. }) });
                     }
-                });
+                    drawn
+                })
             });
         self.menu_reveal = false;
         if clicked.is_some() {
             self.menu.selected = clicked;
             self.show_other_item();
         }
+        // (a question asked since the press is about the item selected now)
+        if self.menu_drag.is_none()
+            && self.prompt.is_none()
+            && let Some(place) = pulled
+            && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+        {
+            if self.menu.selected.as_ref() != Some(&place) {
+                self.menu.selected = Some(place);
+                self.show_other_item();
+                // (the row is under the pointer; scrolling to show all of it would move the rows while they are aimed at)
+                self.menu_reveal = false;
+            }
+            self.menu_drag = Some(MenuDrag { serial: self.menu_serial, pointer, scroll_to: None });
+        }
+        self.drag_menu_item(ui, list.response.rect, &list.inner);
+    }
+
+    /// Goes on with the drag of a menu item, if there is one: shows where it would go, scrolls the list, and moves the item when it
+    /// is let go. `list` is the frame of the list.
+    fn drag_menu_item(&mut self, ui: &mut Ui, list: Rect, scroll: &egui::scroll_area::ScrollAreaOutput<Vec<MenuRow>>) {
+        let Some(mut drag) = self.menu_drag else { return };
+        let (released, down, pointer, escape) =
+            // (not `latest_pos`, which is unknown if the pointer left the window right after the release, in the same frame)
+            ui.input(|i| (i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.interact_pos(), i.key_pressed(Key::Escape)));
+        if escape || self.prompt.is_some() || drag.serial != self.menu_serial || !ui.is_enabled() || !(released || down) {
+            self.menu_drag = None;
+            ui.ctx().stop_dragging();
+            return;
+        }
+        drag.pointer = pointer.unwrap_or(drag.pointer);
+        let at = drag.pointer;
+        let view = scroll.inner_rect.intersect(ui.clip_rect());
+        let rows = &scroll.inner;
+        let beside = !list.x_range().expand(MENU_DROP_REACH).contains(at.x);
+        let (onto, height) = row_under(rows, list, view, at);
+        let onto = onto.map(|index| &rows[index]);
+        let target = onto.map(|row| row.place.as_slice());
+        let place = if beside { None } else { self.menu.place_to_drop(target, height) };
+        if released {
+            self.menu_drag = None;
+            if let Some(place) = place {
+                self.menu.drop_selected(&place);
+                self.menu_reveal = true;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+
+        // (on its own row the item is merely not moved yet)
+        let allowed = place.is_some() || (!beside && target == self.menu.selected.as_deref());
+        ui.ctx().set_cursor_icon(if allowed { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
+
+        if let Some(place) = place {
+            // (the middle of a submenu takes the item in; all else puts it between rows)
+            let into = onto.filter(|row| row.is_submenu && self.menu.place_to_drop(target, 0.5).as_ref() == Some(&place));
+            show_drop_place(ui, rows, view, &place, into);
+        }
+
+        drag.scroll_to = None;
+        let zone = MENU_SCROLL_ZONE.min(view.height() / 4.0);
+        if !beside && zone > 0.0 {
+            // (from -1 at the bottom to 1 at the top, 0 away from both)
+            let up = ((view.top() + zone - at.y).max(0.0) - (at.y - view.bottom() + zone).max(0.0)) / zone;
+            let end = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
+            let step = up.clamp(-1.0, 1.0) * MENU_SCROLL_SPEED * ui.input(|i| i.stable_dt).min(0.1);
+            let offset = scroll.state.clamped_offset().y;
+            let next = (offset - step).clamp(0.0, end);
+            if next != offset {
+                drag.scroll_to = Some(next);
+                ui.ctx().request_repaint();
+            }
+        }
+        self.menu_drag = Some(drag);
     }
 
     /// "Apply" and "Revert", at the foot of the tab.
@@ -859,10 +997,62 @@ fn depth_limit() -> String {
     format!("サブメニューは {} 段までです", menu_edit::MAX_SUBMENU_DEPTH)
 }
 
+/// Marks where the dragged item would go: the submenu `into` which it would go, or else a line between the rows.
+fn show_drop_place(ui: &Ui, rows: &[MenuRow], view: Rect, place: &[usize], into: Option<&MenuRow>) {
+    let painter = ui.painter().with_clip_rect(view.expand(2.0));
+    if let Some(submenu) = into {
+        painter.rect_stroke(submenu.rect, CornerRadius::same(4), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        return;
+    }
+    // (the first row is in no submenu, so its left end is that of the outermost list)
+    let Some(first) = rows.first() else { return };
+    // (in the order of the list, the places compare as the rows follow one another)
+    let next = rows.partition_point(|row| row.place.as_slice() < place);
+    let above = next.checked_sub(1).map(|index| rows[index].rect.bottom());
+    let below = rows.get(next).map(|row| row.rect.top());
+    let y = match (above, below) {
+        (Some(above), Some(below)) => (above + below) / 2.0,
+        (Some(above), None) => above + 1.0,
+        (None, below) => below.unwrap_or_default() - 1.0,
+    };
+    // (next to a row that is partly out of sight, the line would be too. Not `clamp`, which panics if nothing is in sight)
+    let y = y.max(view.top()).min(view.bottom());
+    let x = first.rect.left() + menu_indent(place.len() - 1)..=first.rect.right();
+    // (not the accent colour, which fills the dragged row that the line may touch)
+    painter.hline(x, y, Stroke::new(2.0, ui.visuals().strong_text_color()));
+}
+
+/// The row the pointer at `at` stands for during a drag, `None` below all rows, and how far down that row it is, from 0 to 1.
+/// `list` is the frame of the list and `view` what can be seen of the rows.
+fn row_under(rows: &[MenuRow], list: Rect, view: Rect, at: Pos2) -> (Option<usize>, f32) {
+    // (below a list with rows hidden under it, the bottom of the last one in sight)
+    if at.y > list.bottom() && rows.last().is_some_and(|last| last.rect.top() >= view.bottom()) {
+        let seen = rows.partition_point(|row| row.rect.top() < view.bottom());
+        return (Some(seen.saturating_sub(1)), 1.0);
+    }
+    if at.y > list.bottom() || rows.last().is_none_or(|last| at.y > last.rect.bottom()) {
+        return (None, 0.0);
+    }
+    if at.y < view.top() {
+        let first_seen = rows.partition_point(|row| row.rect.bottom() <= view.top());
+        return (Some(first_seen.min(rows.len() - 1)), 0.0);
+    }
+    let y = at.y.min(view.bottom());
+    // (a gap between two rows counts for the nearer one)
+    let index = rows.windows(2).take_while(|pair| y > (pair[0].rect.bottom() + pair[1].rect.top()) / 2.0).count();
+    let rect = rows[index].rect;
+    (Some(index), ((y - rect.top()) / rect.height()).clamp(0.0, 1.0))
+}
+
+/// How far a row in that many submenus is set in.
+fn menu_indent(depth: usize) -> f32 {
+    16.0 * depth.min(MENU_INDENT_LEVELS) as f32
+}
+
 /// One line of the list of menu items, set in by the submenus it is in.
 fn menu_row(ui: &mut Ui, item: &MenuItem, depth: usize, selected: bool) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.add_space(16.0 * depth.min(MENU_INDENT_LEVELS) as f32);
+        ui.add_space(menu_indent(depth));
         let kind = RichText::new(menu_edit::kind_label(item));
         // (the weak colour cannot be read on the fill of the selected row)
         let kind = if selected { kind } else { kind.weak() };
@@ -1065,11 +1255,12 @@ fn set_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::accesskit::Node;
+    use egui::accesskit::{Action, ActionRequest, Node, TreeId};
     use egui::{
-        Event, FullOutput, OutputCommand, PlatformOutput, PointerButton, Pos2, RawInput, Rect, Role, ViewportCommand, ViewportEvent,
-        ViewportId, pos2,
+        Event, FullOutput, OutputCommand, PlatformOutput, PointerButton, Pos2, RawInput, Rect, Role, TouchDeviceId, TouchId, TouchPhase,
+        ViewportCommand, ViewportEvent, ViewportId, pos2,
     };
+    use std::cmp::Ordering;
 
     fn app_on_the_dim_tab(error: Option<&str>) -> App {
         App {
@@ -1094,6 +1285,7 @@ mod tests {
             menu: Draft::default(),
             menu_serial: 0,
             menu_reveal: false,
+            menu_drag: None,
             prompt: None,
         }
     }
@@ -1108,6 +1300,10 @@ mod tests {
 
     fn submenu(items: Vec<MenuItem>) -> MenuItem {
         MenuItem::Submenu { name: "submenu".into(), items }
+    }
+
+    fn named(name: &str) -> MenuItem {
+        MenuItem::Settings { name: name.into() }
     }
 
     /// Draws one frame.
@@ -1163,6 +1359,11 @@ mod tests {
         node.role() == Role::Button && node.label() == Some(label)
     }
 
+    /// Whether it is the row of the menu item with the name.
+    fn is_row(node: &Node, name: &str) -> bool {
+        node.role() == Role::Button && node.label().and_then(|l| l.strip_prefix(name)).is_some_and(|l| l.starts_with(' '))
+    }
+
     fn shows_button(ctx: &egui::Context, app: &mut App, label: &str) -> bool {
         draw(ctx, app, vec![]).accesskit_update.unwrap().nodes.iter().any(|(_, n)| is_button(n, label))
     }
@@ -1176,6 +1377,55 @@ mod tests {
 
     fn button(pos: Pos2, pressed: bool) -> Event {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// The point in the middle of the row and that far down it, from 0 at its top to 1 at its bottom.
+    fn down(row: Rect, height: f32) -> Pos2 {
+        pos2(row.center().x, row.top() + row.height() * height)
+    }
+
+    /// Presses the button at `from` and moves the pointer to `to`, without letting go.
+    fn drag(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) {
+        draw(ctx, app, vec![Event::PointerMoved(from), button(from, true)]);
+        draw(ctx, app, vec![Event::PointerMoved(to)]);
+    }
+
+    /// What egui-winit makes of a finger that touches the screen, moves on it, or leaves it.
+    fn touch(phase: TouchPhase, pos: Pos2) -> Vec<Event> {
+        let mut events = vec![Event::Touch { device_id: TouchDeviceId(0), id: TouchId(0), phase, pos, force: None }];
+        events.extend(match phase {
+            TouchPhase::Start => vec![Event::PointerMoved(pos), button(pos, true)],
+            TouchPhase::Move => vec![Event::PointerMoved(pos)],
+            TouchPhase::End => vec![button(pos, false), Event::PointerGone],
+            TouchPhase::Cancel => vec![Event::PointerGone],
+        });
+        events
+    }
+
+    fn swipe(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) {
+        draw(ctx, app, touch(TouchPhase::Start, from));
+        draw(ctx, app, touch(TouchPhase::Move, from.lerp(to, 0.5)));
+        draw(ctx, app, touch(TouchPhase::Move, to));
+        draw(ctx, app, touch(TouchPhase::End, to));
+    }
+
+    /// Enough items for the list to scroll.
+    fn many_items() -> Vec<MenuItem> {
+        (0..40).map(|i| named(&format!("item{i}"))).collect()
+    }
+
+    /// Where the rows of the items are, those out of sight included.
+    fn rows(drawn: PlatformOutput, items: &[MenuItem]) -> Vec<Rect> {
+        items.iter().map(|item| place(drawn.clone(), |n| is_row(n, menu_edit::title(item)))).collect()
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    /// What comes in when the window loses the focus.
+    fn focus_loss() -> RawInput {
+        RawInput { events: vec![Event::WindowFocused(false), Event::PointerGone], focused: false, ..Default::default() }
     }
 
     /// Drags the slider to its left end and on to its right end, with the error changing in between.
@@ -1252,14 +1502,13 @@ mod tests {
 
     #[test]
     fn undoing_in_a_field_does_not_bring_in_the_text_of_the_item_selected_before() {
-        let named = |name: &str| MenuItem::Settings { name: name.into() };
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let items = vec![named("first"), named("second")];
         let mut app = app_on_the_menu_tab(items.clone(), Draft { items, selected: Some(vec![0]) });
         focus_field(&ctx, &mut app, "first");
         draw(&ctx, &mut app, vec![Event::Text(" edited".into())]);
-        click_on(&ctx, &mut app, |n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("second")));
+        click_on(&ctx, &mut app, |n| is_row(n, "second"));
         focus_field(&ctx, &mut app, "second");
 
         let undo =
@@ -1296,5 +1545,370 @@ mod tests {
             assert_eq!((closed, shows_button(&ctx, &mut app, answer)), (closes, false), "{answer}");
             assert_eq!((app.menu.items, app.config.desktop_menu.items), (left, Some(applied.clone())), "{answer}");
         }
+    }
+
+    #[test]
+    fn a_dragged_menu_item_goes_where_it_is_let_go_and_stays_selected() {
+        /// The frames from the way to the point where the item is let go.
+        type End = fn(Pos2) -> Vec<Vec<Event>>;
+        let slow: End = |to| vec![vec![Event::PointerMoved(to)], vec![button(to, false)]];
+        let at_once: End = |to| vec![vec![Event::PointerMoved(to), button(to, false), Event::PointerGone]];
+        let items = vec![named("a"), submenu(vec![named("b")]), named("c")];
+        let c_first = vec![named("c"), named("a"), submenu(vec![named("b")])];
+        for (case, dragged, onto, height, end, after, selected) in [
+            ("on another row", "c", "a", 0.1, slow, c_first.clone(), vec![0]),
+            ("on another row, the pointer leaving the window in the same frame", "c", "a", 0.1, at_once, c_first, vec![0]),
+            ("on the middle of a submenu", "a", "submenu", 0.5, slow, vec![submenu(vec![named("b"), named("a")]), named("c")], vec![0, 1]),
+            ("below the last row", "b", "c", 3.0, slow, vec![named("a"), submenu(vec![]), named("c"), named("b")], vec![3]),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: None });
+            let drawn = draw(&ctx, &mut app, vec![]);
+            let from = place(drawn.clone(), |n| is_row(n, dragged)).center();
+            let to = down(place(drawn, |n| is_row(n, onto)), height);
+
+            drag(&ctx, &mut app, from, from.lerp(to, 0.5));
+            for events in end(to) {
+                draw(&ctx, &mut app, events);
+            }
+
+            assert_eq!(app.menu, Draft { items: after, selected: Some(selected) }, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_drag_that_is_too_short_or_called_off_only_selects_the_menu_item() {
+        /// Where the item is let go, from the row of the item and the one it would go to.
+        type Target = fn(Rect, Rect) -> Pos2;
+        /// What happens before that. It gets that point too.
+        type Interruption = fn(&egui::Context, &mut App, Pos2);
+        let onto: Target = |_, other| down(other, 0.1);
+        // (still near enough to go there, but a click there selects no other row)
+        let beside: Target = |own, other| pos2(own.left() - MENU_DROP_REACH / 2.0, down(other, 0.1).y);
+        let nothing: Interruption = |_, _, _| {};
+        let escape: Interruption = |ctx, app, _| {
+            draw(ctx, app, vec![key(Key::Escape)]);
+        };
+        let question: Interruption = |ctx, app, _| {
+            request_close(ctx, app);
+        };
+        let other_tab: Interruption = |ctx, app, _| {
+            app.tab = Tab::Dim;
+            draw(ctx, app, vec![]);
+            app.tab = Tab::DesktopMenu;
+        };
+        // (in these two the button is let go unseen, and pressed again for a click once the window is back)
+        let focus_lost: Interruption = |ctx, app, at| {
+            run(ctx, app, focus_loss());
+            draw(ctx, app, vec![Event::WindowFocused(true), Event::PointerMoved(at), button(at, true)]);
+        };
+        let minimized: Interruption = |ctx, app, at| {
+            // (eframe then calls only `App::logic`, and keeps the events for the next frame)
+            let _ = ctx.run_logic(&focus_loss(), |ctx| eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest()));
+            draw(ctx, app, focus_loss().events);
+            draw(ctx, app, vec![Event::WindowFocused(true), Event::PointerMoved(at), button(at, true)]);
+        };
+        let cases: [(&str, Target, Interruption); 8] = [
+            ("no further than a click may, but onto another row", |own, _| own.center_top() - vec2(0.0, 4.0), nothing),
+            ("let go far to the left of the list", |_, other| down(other, 0.1) - vec2(other.width(), 0.0), nothing),
+            ("let go far to the right of the list", |_, other| down(other, 0.1) + vec2(other.width(), 0.0), nothing),
+            ("Esc", onto, escape),
+            ("a question comes up", onto, question),
+            ("another tab and back", onto, other_tab),
+            ("the window loses the focus", beside, focus_lost),
+            ("the window is minimized", beside, minimized),
+        ];
+        let items = vec![submenu(vec![named("a")]), named("b")];
+        for (case, target, interrupt) in cases {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            // (with a change that is not applied, so that a request to close asks)
+            let mut app = app_on_the_menu_tab(vec![], Draft { items: items.clone(), selected: None });
+            let drawn = draw(&ctx, &mut app, vec![]);
+            let own = place(drawn.clone(), |n| is_row(n, "b"));
+            let to = target(own, place(drawn, |n| is_row(n, "a")));
+
+            drag(&ctx, &mut app, own.center_top() + vec2(0.0, 1.0), to);
+            interrupt(&ctx, &mut app, to);
+            draw(&ctx, &mut app, vec![]);
+            draw(&ctx, &mut app, vec![button(to, false)]);
+
+            assert_eq!(app.menu, Draft { items: items.clone(), selected: Some(vec![1]) }, "{case}");
+        }
+    }
+
+    #[test]
+    fn deleting_the_dragged_menu_item_leaves_the_others_where_they_are() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let items = vec![named("a"), named("b"), named("c"), named("d")];
+        let mut app = app_on_the_menu_tab(items.clone(), Draft { items, selected: None });
+        let drawn = draw(&ctx, &mut app, vec![]);
+        let from = place(drawn.clone(), |n| is_row(n, "c")).center();
+        let to = down(place(drawn, |n| is_row(n, "a")), 0.1);
+
+        drag(&ctx, &mut app, from, to);
+        let nodes = draw(&ctx, &mut app, vec![]).accesskit_update.unwrap().nodes;
+        let target_node = nodes.iter().find(|(_, n)| is_button(n, "削除")).unwrap().0;
+        let focus = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node, data: None };
+        draw(&ctx, &mut app, vec![Event::AccessKitActionRequest(focus)]);
+        draw(&ctx, &mut app, vec![key(Key::Space)]);
+        draw(&ctx, &mut app, vec![]);
+        draw(&ctx, &mut app, vec![button(to, false)]);
+
+        assert_eq!(app.menu, Draft { items: vec![named("a"), named("b"), named("d")], selected: Some(vec![2]) });
+    }
+
+    #[test]
+    fn dragging_a_menu_item_changes_nothing_while_the_feature_is_off() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let before = Draft { items: vec![named("a"), named("b")], selected: None };
+        let mut app = app_on_the_menu_tab(before.items.clone(), before.clone());
+        app.config.desktop_menu.enabled = false;
+        let drawn = draw(&ctx, &mut app, vec![]);
+        let from = place(drawn.clone(), |n| is_row(n, "b")).center();
+        let to = down(place(drawn, |n| is_row(n, "a")), 0.1);
+
+        drag(&ctx, &mut app, from, to);
+        draw(&ctx, &mut app, vec![button(to, false)]);
+
+        assert_eq!(app.menu, before);
+    }
+
+    #[test]
+    fn a_menu_item_held_near_the_top_or_the_bottom_of_a_long_list_goes_to_the_row_that_has_scrolled_there() {
+        let items = many_items();
+        let nearest = |rows: &[Rect], y: f32| {
+            let distance = |i: &usize| (rows[*i].center().y - y).abs();
+            (0..rows.len()).min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap()
+        };
+        // (the point is given as how far down the list it is, in rows from the end that it is near)
+        for (case, dragged, height, rows_down, scrolled) in
+            [("top", items.len() - 1, 0.0, 0.5, Ordering::Less), ("bottom", 0, MENU_LIST_HEIGHT, -0.5, Ordering::Greater)]
+        {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: Some(vec![dragged]) });
+            let first = rows(draw(&ctx, &mut app, vec![]), &items)[0];
+            let to = pos2(first.center().x, first.top() + height + first.height() * rows_down);
+            app.menu_reveal = true;
+            // (as many frames as it takes for the list to come to rest)
+            for _ in 0..200 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let before = rows(draw(&ctx, &mut app, vec![]), &items);
+
+            drag(&ctx, &mut app, before[dragged].center(), to);
+            for _ in 0..30 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let after = rows(draw(&ctx, &mut app, vec![button(to, false)]), &items);
+
+            let under = nearest(&after, to.y);
+            assert_eq!(under.cmp(&nearest(&before, to.y)), scrolled, "{case}: the list has not scrolled that way");
+            let next = if to.y < after[under].center().y { under } else { under + 1 };
+            // (the rows below the dragged one move up by one when that is taken out)
+            let at = if next > dragged { next - 1 } else { next };
+            let mut expected = items.clone();
+            let item = expected.remove(dragged);
+            expected.insert(at, item);
+            assert_eq!(app.menu, Draft { items: expected, selected: Some(vec![at]) }, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_menu_item_let_go_far_above_or_below_a_long_list_goes_next_to_the_nearest_row_in_sight() {
+        /// Which row the item goes before, from the rows and the top and the bottom of the list.
+        type Next = fn(&[Rect], f32, f32) -> usize;
+        let first_in_sight: Next = |rows, top, _| rows.iter().position(|row| row.bottom() > top).unwrap();
+        let after_the_last_in_sight: Next = |rows, _, bottom| rows.iter().filter(|row| row.top() < bottom).count();
+        // (the point is given as how far down the list it is, from 0 at its top to 1 at its bottom)
+        for (case, let_go, next) in [("above", -1.0, first_in_sight), ("below", 2.0, after_the_last_in_sight)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let items = many_items();
+            let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: None });
+            let first = rows(draw(&ctx, &mut app, vec![]), &items)[0];
+            let down_the_list = |part: f32| pos2(first.center().x, first.top() + MENU_LIST_HEIGHT * part);
+            let to = down_the_list(let_go);
+
+            drag(&ctx, &mut app, first.center(), down_the_list(2.0));
+            for _ in 0..30 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            let after = rows(draw(&ctx, &mut app, vec![Event::PointerMoved(to), button(to, false)]), &items);
+
+            assert!(after[0].top() < first.top(), "{case}: the list has not scrolled down");
+            // (the rows below the first one move up by one when that is taken out)
+            let at = next(&after, first.top(), first.top() + MENU_LIST_HEIGHT) - 1;
+            let mut expected = items;
+            let dragged = expected.remove(0);
+            expected.insert(at, dragged);
+            assert_eq!(app.menu, Draft { items: expected, selected: Some(vec![at]) }, "{case}");
+        }
+    }
+
+    #[test]
+    fn swiping_over_the_menu_items_scrolls_the_list_and_moves_none_of_them() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let items = many_items();
+        let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: None });
+        // (egui lets a finger scroll the list only from the frame after the one that finds it too long)
+        draw(&ctx, &mut app, vec![]);
+        let before = rows(draw(&ctx, &mut app, vec![]), &items);
+        let (from, to) = (before[8].center(), before[2].center());
+
+        swipe(&ctx, &mut app, from, to);
+
+        let after = rows(draw(&ctx, &mut app, vec![]), &items);
+        let scrolled = after[0].top() < before[0].top();
+        assert_eq!((scrolled, app.menu.items), (true, items));
+    }
+
+    #[test]
+    fn swiping_over_menu_items_that_are_all_in_sight_scrolls_the_tab_and_moves_none_of_them() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let command =
+            |name: &str| MenuItem::Command { name: name.into(), program: String::new(), args: String::new(), working_dir: String::new() };
+        let items = ["a", "b", "c", "d"].map(command).to_vec();
+        let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: None });
+        // (the notice of that and the fields of an item make the tab too long for the smallest window)
+        app.engine_runs = false;
+        // (egui keeps the size for the frames after this one)
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        run(&ctx, &mut app, RawInput { screen_rect: Some(window), ..Default::default() });
+        let row = place(draw(&ctx, &mut app, vec![]), |n| is_row(n, "c")).center();
+        // (the tab can be swiped only once egui has seen a finger)
+        draw(&ctx, &mut app, touch(TouchPhase::Start, row));
+        draw(&ctx, &mut app, touch(TouchPhase::End, row));
+        let before = draw(&ctx, &mut app, vec![]);
+        let from = place(before.clone(), |n| is_row(n, "c")).center();
+
+        swipe(&ctx, &mut app, from, from - vec2(0.0, 40.0));
+
+        // (a button above the list, which scrolls with the tab only)
+        let top = |drawn| place(drawn, |n| is_button(n, "上へ")).top();
+        let scrolled = top(draw(&ctx, &mut app, vec![])) < top(before);
+        assert_eq!((scrolled, app.menu.items), (true, items));
+    }
+
+    #[test]
+    fn the_mouse_moves_menu_items_and_does_not_scroll_the_list_even_after_a_swipe() {
+        let items = many_items();
+        // (beside a row that is set in, the pointer is on the list itself)
+        for (case, on_a_row, finger_leaves) in [
+            ("from a row", true, true),
+            ("from beside a row", false, true),
+            ("from a row, with nothing having told that a finger left", true, false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let menu = vec![submenu(items.clone())];
+            let mut app = app_on_the_menu_tab(menu.clone(), Draft { items: menu, selected: None });
+            // (as above, for the swipe to scroll the list)
+            draw(&ctx, &mut app, vec![]);
+            let start = rows(draw(&ctx, &mut app, vec![]), &items);
+            swipe(&ctx, &mut app, start[8].center(), start[2].center());
+            // (as many frames as it takes for the list to come to rest)
+            for _ in 0..200 {
+                draw(&ctx, &mut app, vec![]);
+            }
+            if !finger_leaves {
+                // (the pointer is gone, or egui would take the way to the mouse for a move of the finger)
+                draw(&ctx, &mut app, touch(TouchPhase::Start, start[5].center()));
+                draw(&ctx, &mut app, vec![Event::PointerGone]);
+            }
+            let before = rows(draw(&ctx, &mut app, vec![]), &items);
+            let dragged = before.iter().position(|row| row.top() > start[2].top()).unwrap();
+            let onto = dragged + 3;
+            let row = before[dragged];
+            let from = if on_a_row { row.center() } else { row.left_center() - vec2(menu_indent(1) / 2.0, 0.0) };
+
+            drag(&ctx, &mut app, from, down(before[onto], 0.9));
+            draw(&ctx, &mut app, vec![button(down(before[onto], 0.9), false)]);
+
+            let after = rows(draw(&ctx, &mut app, vec![]), &items);
+            let mut expected = items.clone();
+            if on_a_row {
+                let item = expected.remove(dragged);
+                expected.insert(onto, item);
+            }
+            assert_eq!((after[0], app.menu.items), (before[0], vec![submenu(expected)]), "{case}");
+        }
+    }
+
+    #[test]
+    fn pressing_a_menu_item_and_reaching_the_next_one_in_the_same_frame_drags_neither() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let before = Draft { items: vec![named("a"), named("b"), named("c")], selected: None };
+        let mut app = app_on_the_menu_tab(before.items.clone(), before.clone());
+        let row = rows(draw(&ctx, &mut app, vec![]), &before.items);
+        let (from, next, to) = (row[0].center(), row[1].center(), down(row[2], 0.9));
+
+        draw(&ctx, &mut app, vec![Event::PointerMoved(from), button(from, true), Event::PointerMoved(next)]);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(to)]);
+        draw(&ctx, &mut app, vec![button(to, false)]);
+
+        assert_eq!(app.menu, before);
+    }
+
+    #[test]
+    fn a_menu_item_pressed_before_a_question_came_up_is_not_selected_by_moving_the_mouse() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let before = Draft { items: vec![submenu(vec![named("a")]), named("b")], selected: Some(vec![0]) };
+        let mut app = app_on_the_menu_tab(before.items.clone(), before.clone());
+        let drawn = draw(&ctx, &mut app, vec![]);
+        let from = place(drawn.clone(), |n| is_row(n, "b")).center();
+        let to = down(place(drawn.clone(), |n| is_row(n, "a")), 0.1);
+        let target_node = drawn.accesskit_update.unwrap().nodes.iter().find(|(_, n)| is_button(n, "削除")).unwrap().0;
+        let delete = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node, data: None };
+
+        draw(&ctx, &mut app, vec![Event::PointerMoved(from), button(from, true)]);
+        draw(&ctx, &mut app, vec![Event::AccessKitActionRequest(delete)]);
+        draw(&ctx, &mut app, vec![Event::PointerMoved(to)]);
+
+        assert_eq!((shows_button(&ctx, &mut app, "削除する"), app.menu), (true, before));
+    }
+
+    #[test]
+    fn a_menu_item_pressed_when_the_window_loses_the_focus_is_not_dragged_once_the_window_is_back() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let before = Draft { items: vec![named("a"), named("b")], selected: None };
+        let mut app = app_on_the_menu_tab(before.items.clone(), before.clone());
+        let drawn = draw(&ctx, &mut app, vec![]);
+        let from = place(drawn.clone(), |n| is_row(n, "b")).center();
+        let other = place(drawn, |n| is_row(n, "a"));
+        // (near enough for a dragged item to go there, but a click there selects no row, which would end a drag)
+        let to = pos2(other.left() - MENU_DROP_REACH / 2.0, down(other, 0.1).y);
+
+        draw(&ctx, &mut app, vec![Event::PointerMoved(from), button(from, true)]);
+        // (the pointer is still over the window, and the button is let go unseen)
+        run(&ctx, &mut app, RawInput { events: vec![Event::WindowFocused(false)], focused: false, ..Default::default() });
+        draw(&ctx, &mut app, vec![Event::WindowFocused(true), Event::PointerMoved(to)]);
+        draw(&ctx, &mut app, vec![button(to, true)]);
+        draw(&ctx, &mut app, vec![button(to, false)]);
+
+        assert_eq!(app.menu, before);
+    }
+
+    #[test]
+    fn tapping_a_menu_item_selects_it() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let items = vec![named("a"), named("b")];
+        let mut app = app_on_the_menu_tab(items.clone(), Draft { items: items.clone(), selected: None });
+        let at = place(draw(&ctx, &mut app, vec![]), |n| is_row(n, "b")).center();
+
+        draw(&ctx, &mut app, touch(TouchPhase::Start, at));
+        draw(&ctx, &mut app, touch(TouchPhase::End, at));
+
+        assert_eq!(app.menu, Draft { items, selected: Some(vec![1]) });
     }
 }
