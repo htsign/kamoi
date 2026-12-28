@@ -32,7 +32,7 @@ pub fn perform(item: &MenuItem, action: Action) -> Result<(), String> {
 }
 
 fn open_settings() -> Result<(), String> {
-    let settings = super::spawn_self(crate::SETTINGS_ARG)?;
+    let settings = super::spawn_self(&[crate::SETTINGS_ARG])?;
     // (this process ends at once, and with it the reason Windows had to let the new one come to the front)
     unsafe { AllowSetForegroundWindow(settings.id()) };
     Ok(())

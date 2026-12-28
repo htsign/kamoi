@@ -11,6 +11,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod config;
+mod double_click;
 mod geometry;
 mod launch;
 mod menu;

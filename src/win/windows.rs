@@ -76,7 +76,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 }
 
 /// All top-level windows, front first.
-fn top_level() -> Vec<HWND> {
+pub fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn add(hwnd: HWND, out: LPARAM) -> BOOL {
         unsafe { (*(out as *mut Vec<HWND>)).push(hwnd) };
         1

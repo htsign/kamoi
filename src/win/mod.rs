@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod admin;
 pub mod autostart;
+mod desktop_click;
 mod dim;
 pub mod engine;
 pub mod picker;
@@ -138,10 +139,10 @@ pub fn tell_engine_to_reload() {
     }
 }
 
-/// Starts this program once more with `arg`.
-pub fn spawn_self(arg: &str) -> Result<std::process::Child, String> {
+/// Starts this program once more with `args`.
+pub fn spawn_self(args: &[&str]) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).arg(arg).spawn().map_err(|e| e.to_string())
+    std::process::Command::new(exe).args(args).spawn().map_err(|e| e.to_string())
 }
 
 /// The settings window, if it is open.
@@ -153,6 +154,16 @@ pub fn settings_window() -> Option<HWND> {
 /// An open desktop menu, which has a process of its own.
 fn menu_window() -> Option<HWND> {
     window_of_class(popup::CLASS)
+}
+
+/// Closes every open desktop menu but the one of the window `keep`, which may be null. Their processes then end by themselves,
+/// unless they have something to report.
+fn dismiss_menus(keep: HWND) {
+    for hwnd in windows::top_level() {
+        if hwnd != keep && windows::class_name(hwnd) == popup::CLASS {
+            unsafe { PostMessageW(hwnd, popup::WM_DISMISS, 0, 0) };
+        }
+    }
 }
 
 /// Ends the resident process, open desktop menus and the settings window, and waits until all are gone.

@@ -1,23 +1,37 @@
 //! The desktop menu drawn with the Windows standard menu.
 
 use std::cell::RefCell;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, EndMenu, GetSystemMetrics, HMENU, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, SM_MENUDROPALIGNMENT, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_CLOSE, WM_INITMENUPOPUP,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, EndMenu, GetSystemMetrics, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, SM_MENUDROPALIGNMENT, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_APP, WM_CLOSE, WM_INITMENUPOPUP,
 };
 
 use super::wide;
 use crate::menu::{Choice, Content, Item, Point, Renderer};
 use crate::standard_menu::{self, Commands, Entry};
 
-/// The class of the window that owns an open menu, by which `--quit` finds it.
+/// The class of the window that owns an open menu, by which `--quit` and the other menus find it.
 pub const CLASS: &str = "kamoi.menu";
+/// Closes the menu. Unlike `WM_CLOSE` it never ends the process, which may have a message of failure up.
+pub const WM_DISMISS: u32 = WM_APP + 1;
+/// How long a process waits for its turn to make a menu's window. One that does not get it in this time goes on without, as the
+/// holder is stuck.
+const TURN_MS: u32 = 1000;
+/// How long the menu's window tries to come to the front, which Windows refuses while a menu just dismissed is still up. Where the
+/// process has no right to the front at all, every menu shows this much later.
+const FRONT_MS: u64 = 200;
+/// How long it waits between two tries.
+const FRONT_RETRY_MS: u64 = 10;
 
 static CLOSE_ENDS_PROCESS: AtomicBool = AtomicBool::new(false);
 
@@ -46,19 +60,24 @@ impl Renderer for StandardMenu {
         unsafe {
             // (the manifest says the same; this covers a build without one)
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let hwnd = owner_window()?;
             let popup = CreatePopupMenu();
             if popup.is_null() {
-                let error = std::io::Error::last_os_error().to_string();
-                DestroyWindow(hwnd);
-                return Err(error);
+                return Err(std::io::Error::last_os_error().to_string());
             }
             let mut session = Session { content, commands: Commands::default(), unfilled: Vec::new() };
             session.fill(popup, None);
+            // (only once the menu is filled, so that little time passes between making the window and bringing it to the front)
+            let hwnd = match owner_window() {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    DestroyMenu(popup);
+                    return Err(error);
+                }
+            };
             SESSION.set(Some(session));
 
             // (without coming to the front, the menu does not close when the user clicks elsewhere)
-            SetForegroundWindow(hwnd);
+            bring_to_front(hwnd);
             let align = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 { TPM_RIGHTALIGN } else { TPM_LEFTALIGN };
             // (without TPM_NONOTIFY: the window has to hear of the submenus about to open)
             let chosen = TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, at.x, at.y, hwnd, std::ptr::null());
@@ -71,12 +90,49 @@ impl Renderer for StandardMenu {
     }
 }
 
-/// A hidden window for the menu to send its messages to.
+/// The turn to make a menu's window, which the menu processes take one at a time while the value lives.
+struct Turn(Option<OwnedHandle>);
+
+impl Turn {
+    fn take() -> Self {
+        let mutex = unsafe {
+            let mutex = CreateMutexW(std::ptr::null(), 0, wide(r"Local\kamoi.menu").as_ptr());
+            (!mutex.is_null()).then(|| OwnedHandle::from_raw_handle(mutex))
+        };
+        if let Some(mutex) = &mutex {
+            unsafe { WaitForSingleObject(mutex.as_raw_handle(), TURN_MS) };
+        }
+        Turn(mutex)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(mutex) = &self.0 {
+            unsafe { ReleaseMutex(mutex.as_raw_handle()) };
+        }
+    }
+}
+
+/// A hidden window for the menu to send its messages to. Closes the menus that other processes have a window for by then, so
+/// that of menus started close together only one stays.
 fn owner_window() -> Result<HWND, String> {
+    // (in turns: two that looked for each other's window at the same time would both close)
+    let _turn = Turn::take();
     let hwnd = super::hidden_window(CLASS, None, wndproc)?;
     // (for `--quit` without administrator rights while this process has them)
     super::accept(hwnd, WM_CLOSE);
+    super::accept(hwnd, WM_DISMISS);
+    super::dismiss_menus(hwnd);
     Ok(hwnd)
+}
+
+/// Brings the window to the front, trying again for a while if Windows refuses.
+fn bring_to_front(hwnd: HWND) {
+    let deadline = Instant::now() + Duration::from_millis(FRONT_MS);
+    while unsafe { SetForegroundWindow(hwnd) } == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(FRONT_RETRY_MS));
+    }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -88,6 +144,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 session.open(wparam as HMENU);
             }
         }),
+        WM_DISMISS => {
+            unsafe { EndMenu() };
+        }
         // (the window stays until the process ends)
         WM_CLOSE => {
             if CLOSE_ENDS_PROCESS.load(Ordering::Relaxed) {

@@ -61,7 +61,7 @@ struct Starting {
 
 impl Starting {
     fn now() -> Result<Self, String> {
-        Ok(Self { process: win::spawn_self(crate::BACKGROUND_ARG)?, since: Instant::now() })
+        Ok(Self { process: win::spawn_self(&[crate::BACKGROUND_ARG])?, since: Instant::now() })
     }
 }
 

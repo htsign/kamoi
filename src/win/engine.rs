@@ -19,6 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER,
 };
 
+use super::desktop_click::Watcher;
 use super::dim::Dimmer;
 use super::size_tip::SizeTip;
 use super::{admin, autostart, tray, wide, windows};
@@ -63,6 +64,8 @@ struct Engine {
     drag: Option<Drag>,
     tip: SizeTip,
     dimmer: Dimmer,
+    /// Watches for the double click that opens the desktop menu.
+    desktop_click: Option<Watcher>,
 }
 
 thread_local! {
@@ -103,6 +106,7 @@ pub fn run() -> Result<(), String> {
             drag: None,
             tip: SizeTip::new(),
             dimmer: Dimmer::default(),
+            desktop_click: None,
         }));
         tray::add(hwnd, false);
         with_engine(Engine::reload);
@@ -141,7 +145,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_ENDSESSION if wparam != 0 => tray::remove(hwnd),
         WM_DESTROY => {
             tray::remove(hwnd);
-            with_engine(Engine::stop);
+            with_engine(|e| {
+                e.stop();
+                e.watch_desktop(false);
+            });
             unsafe { PostQuitMessage(0) };
         }
         _ if msg == TASKBAR_CREATED.with(|m| *m) => tray::add(hwnd, with_engine(|e| e.paused).unwrap_or(false)),
@@ -151,7 +158,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 }
 
 fn open_settings() {
-    let _ = super::spawn_self(crate::SETTINGS_ARG);
+    let _ = super::spawn_self(&[crate::SETTINGS_ARG]);
 }
 
 /// Hands the notification on as a message, so that it is dealt with between two others and never in the middle of one.
@@ -190,6 +197,7 @@ impl Engine {
     /// Asks Windows for exactly what the settings need, and nothing while paused.
     fn apply(&mut self) {
         self.stop();
+        self.watch_desktop(!self.paused && self.config.desktop_menu.enabled);
         if self.paused {
             self.dimmer.destroy();
             return;
@@ -219,6 +227,17 @@ impl Engine {
         }
         self.drag = None;
         self.tip.hide();
+    }
+
+    /// Not part of [`Engine::stop`]: a watcher that runs already is kept, so that applying the settings again starts no second one.
+    fn watch_desktop(&mut self, on: bool) {
+        if !on {
+            self.desktop_click = None;
+        } else if self.desktop_click.as_ref().is_none_or(Watcher::has_ended) {
+            // (the old one first: dropping it takes the registration of the whole process back)
+            self.desktop_click = None;
+            self.desktop_click = Watcher::start();
+        }
     }
 
     fn hook(&mut self, first: u32, last: u32) {
