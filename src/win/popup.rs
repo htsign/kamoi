@@ -5,12 +5,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, EndMenu, GetSystemMetrics, HMENU, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, RegisterClassW, SM_MENUDROPALIGNMENT, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CLOSE, WM_INITMENUPOPUP, WNDCLASSW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, EndMenu, GetSystemMetrics, HMENU, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, SM_MENUDROPALIGNMENT, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_CLOSE, WM_INITMENUPOPUP,
 };
 
 use super::wide;
@@ -74,35 +73,13 @@ impl Renderer for StandardMenu {
 
 /// A hidden window for the menu to send its messages to.
 fn owner_window() -> Result<HWND, String> {
-    unsafe {
-        let class = wide(CLASS);
-        let instance = GetModuleHandleW(std::ptr::null());
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), ..Default::default() };
-        RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            std::ptr::null(),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            instance,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // (for `--quit` without administrator rights while this process has them)
-        super::accept(hwnd, WM_CLOSE);
-        Ok(hwnd)
-    }
+    let hwnd = super::hidden_window(CLASS, None, wndproc)?;
+    // (for `--quit` without administrator rights while this process has them)
+    super::accept(hwnd, WM_CLOSE);
+    Ok(hwnd)
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_INITMENUPOPUP => SESSION.with(|session| {
             if let Ok(mut session) = session.try_borrow_mut()

@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 
 use ::windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use ::windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, FindWindowW, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, MSGFLT_ALLOW, PostMessageW, WM_CLOSE,
+    ChangeWindowMessageFilterEx, CreateWindowExW, FindWindowW, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId, MSGFLT_ALLOW,
+    PostMessageW, RegisterClassW, WM_CLOSE, WNDCLASSW, WS_POPUP,
 };
 
 use crate::geometry::Rect;
@@ -64,10 +66,50 @@ fn cursor() -> POINT {
     p
 }
 
+/// Registers a window class and creates a window of it that is never shown.
+fn hidden_window(
+    class: &str,
+    title: Option<&str>,
+    wndproc: extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> Result<HWND, String> {
+    let class = wide(class);
+    let title = title.map(wide);
+    let title = title.as_ref().map_or(std::ptr::null(), |title| title.as_ptr());
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), ..Default::default() };
+        RegisterClassW(&wc);
+        // (a hidden top-level window, not a message-only one: those get no broadcasts such as WM_DISPLAYCHANGE)
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(hwnd)
+    }
+}
+
+/// A window with the class name, of any process.
+fn window_of_class(class: &str) -> Option<HWND> {
+    let hwnd = unsafe { FindWindowW(wide(class).as_ptr(), std::ptr::null()) };
+    (!hwnd.is_null()).then_some(hwnd)
+}
+
 /// The window of the resident process, if it runs.
 fn engine_window() -> Option<HWND> {
-    let hwnd = unsafe { FindWindowW(wide(engine::CLASS).as_ptr(), std::ptr::null()) };
-    (!hwnd.is_null()).then_some(hwnd)
+    window_of_class(engine::CLASS)
 }
 
 pub fn engine_runs() -> bool {
@@ -110,8 +152,7 @@ pub fn settings_window() -> Option<HWND> {
 
 /// An open desktop menu, which has a process of its own.
 fn menu_window() -> Option<HWND> {
-    let hwnd = unsafe { FindWindowW(wide(popup::CLASS).as_ptr(), std::ptr::null()) };
-    (!hwnd.is_null()).then_some(hwnd)
+    window_of_class(popup::CLASS)
 }
 
 /// Ends the resident process, open desktop menus and the settings window, and waits until all are gone.

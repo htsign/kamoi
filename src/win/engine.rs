@@ -7,17 +7,16 @@
 use std::cell::{Cell, RefCell};
 
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
-    GA_ROOT, GetAncestor, GetMessageW, IsWindow, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
+    DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GetAncestor,
+    GetMessageW, IsWindow, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterWindowMessageW,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER,
 };
 
 use super::dim::Dimmer;
@@ -88,30 +87,9 @@ pub fn run() -> Result<(), String> {
         // (the manifest says the same; this covers a build without one)
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let class = wide(CLASS);
-        let instance = GetModuleHandleW(std::ptr::null());
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), ..Default::default() };
-        RegisterClassW(&wc);
         Dimmer::register_class();
-        let title = wide(if admin::is_elevated() { ELEVATED_TITLE } else { "" });
-        // (a hidden top-level window, not a message-only one: those get no broadcasts such as WM_DISPLAYCHANGE)
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            instance,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let title = if admin::is_elevated() { ELEVATED_TITLE } else { "" };
+        let hwnd = super::hidden_window(CLASS, Some(title), wndproc)?;
         for message in [WM_RELOAD, WM_CLOSE, WM_TRAY, TASKBAR_CREATED.with(|m| *m)] {
             super::accept(hwnd, message);
         }
@@ -138,7 +116,7 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_EVENT => drop(with_engine(|e| e.on_event(wparam as u32, lparam as HWND))),
         WM_TIMER => drop(with_engine(|e| e.on_timer(wparam))),
