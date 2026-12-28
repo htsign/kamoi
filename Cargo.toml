@@ -14,7 +14,14 @@ toml = "1"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "glow", "default_fonts"] }
 rfd = { version = "0.18", default-features = false }
 # For COM interfaces, which windows-sys has none of.
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_TaskScheduler", "Win32_System_Variant", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = [
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_TaskScheduler",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
+] }
 windows-sys = { version = "0.61", features = [
   "Win32_Devices_HumanInterfaceDevice",
   "Win32_Foundation",

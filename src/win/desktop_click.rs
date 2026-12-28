@@ -7,7 +7,10 @@
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
 
+use ::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use ::windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2, UIA_CONTROLTYPE_ID, UIA_ListControlTypeId};
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::UI::Controls::LVM_GETSELECTEDCOUNT;
@@ -22,12 +25,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_CLOSE, WM_INPUT, WindowFromPoint,
 };
 
-use super::{admin, wide, windows};
+use super::{Com, admin, wide, windows};
 use crate::double_click::{self, Detector, Limits};
 use crate::menu::Point;
 
 const CLASS: &str = "kamoi.mouse";
-/// How long Explorer has to say how many icons are selected.
+/// How long Explorer has to say whether an icon was double-clicked.
 const ANSWER_MS: u32 = 500;
 
 /// What the thread and its owner tell each other. The registration is made and taken back only while this is locked.
@@ -131,7 +134,7 @@ fn read_report(detector: &mut Detector, input: LPARAM) -> Option<Point> {
 
 /// Opens the desktop menu at `at` if there is empty space of the desktop there.
 fn open_if_empty(at: Point, shared: &Mutex<Shared>) {
-    if desktop_view_at(at).is_some_and(is_empty_space)
+    if desktop_view_at(at).is_some_and(|view| is_empty_space(view, at))
         // (paused or turned off while Explorer was asked)
         && shared.lock().is_ok_and(|shared| !shared.stopped)
     {
@@ -139,15 +142,24 @@ fn open_if_empty(at: Point, shared: &Mutex<Shared>) {
     }
 }
 
-/// Whether the double click on the desktop's view was on no icon. `false` if that cannot be told.
-fn is_empty_space(view: HWND) -> bool {
-    let Some(list) = child_of_class(view, "SysListView32") else { return false };
+/// Whether the double click at `at` on the desktop's view was on no icon. `false` if that cannot be told.
+fn is_empty_space(view: HWND, at: Point) -> bool {
+    let list = child_of_class(view, "SysListView32");
     // (hidden when the desktop is set to show no icons)
-    if !is_visible(list) {
+    if list.is_some_and(|list| !is_visible(list)) {
         return true;
     }
-    // (a message to a process with greater rights is dropped and answers 0, just as "nothing is selected" does)
-    (admin::is_elevated() || admin::has_full_token(list) == Some(false)) && selected_count(list) == Some(0)
+    // (into a process with greater rights, a message is dropped and answers 0 just as "nothing is selected" does, and UI
+    // Automation cannot look)
+    if !admin::is_elevated() && admin::has_full_token(list.unwrap_or(view)) != Some(false) {
+        return false;
+    }
+    match list {
+        Some(list) => selected_count(list) == Some(0),
+        // (on its empty space the list itself is found: an icon, or a part of one such as its text, is something else)
+        // (a window that came up there meanwhile, such as a folder the double click opened, has lists too)
+        None => element_kind_at(at) == Some(UIA_ListControlTypeId) && desktop_view_at(at) == Some(view),
+    }
 }
 
 fn open_menu(at: Point) {
@@ -265,6 +277,20 @@ fn selected_count(list: HWND) -> Option<usize> {
     let flags = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
     let answered = unsafe { SendMessageTimeoutW(list, LVM_GETSELECTEDCOUNT, 0, 0, flags, ANSWER_MS, &mut count) };
     (answered != 0).then_some(count)
+}
+
+/// The control type of what UI Automation finds at the point. `None` if there is no answer in time.
+fn element_kind_at(at: Point) -> Option<UIA_CONTROLTYPE_ID> {
+    // (UI Automation is to be called from a thread with no windows, in the multithreaded apartment)
+    let _com = Com::multithreaded();
+    let automation: IUIAutomation2 = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    unsafe { automation.SetConnectionTimeout(ANSWER_MS) }.ok()?;
+    unsafe { automation.SetTransactionTimeout(ANSWER_MS) }.ok()?;
+    let asked = Instant::now();
+    let element = unsafe { automation.ElementFromPoint(::windows::Win32::Foundation::POINT { x: at.x, y: at.y }) }.ok()?;
+    let kind = unsafe { element.CurrentControlType() }.ok()?;
+    // (each wait has a time limit of its own, and they add up)
+    (asked.elapsed() <= Duration::from_millis(ANSWER_MS.into())).then_some(kind)
 }
 
 /// Lets the process come to the front. Windows may refuse, and then there is nothing else to do.

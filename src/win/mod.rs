@@ -16,7 +16,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 
 use ::windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-use ::windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use ::windows::Win32::System::Com::{COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -47,9 +47,19 @@ impl From<RECT> for Rect {
 struct Com(bool);
 
 impl Com {
+    /// In a single-threaded apartment.
     fn new() -> Self {
+        Self::initialize(COINIT_APARTMENTTHREADED)
+    }
+
+    /// In the multithreaded apartment.
+    fn multithreaded() -> Self {
+        Self::initialize(COINIT_MULTITHREADED)
+    }
+
+    fn initialize(flavour: COINIT) -> Self {
         // (RPC_E_CHANGED_MODE: the thread has COM already in the other flavour, which serves as well but is not ours to end)
-        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) } != RPC_E_CHANGED_MODE)
+        Com(unsafe { CoInitializeEx(None, flavour) } != RPC_E_CHANGED_MODE)
     }
 }
 
